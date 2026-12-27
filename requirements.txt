@@ -1,3 +1,4 @@
+# TRACE Lite runtime (Python 3.11 on Streamlit Cloud)
 numpy==2.2.6
 pandas==2.3.3
 networkx==3.4.2
