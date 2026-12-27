@@ -9,6 +9,7 @@ import networkx as nx
 import pandas as pd
 from pyvis.network import Network
 
+from core.config import DEFAULT_CONFIG
 from core.rules import format_amount, format_dt
 
 FOCUS = "#087873"
@@ -144,6 +145,8 @@ def render_graph(
 # Берём vis-network прямо из PyVis. Поля CSV передаются через tojson и textContent.
 _TEMPLATE = """
 <!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="author" content="всеmogущие · quatathon">
+<!-- vsmg:cbe58f5b69a2 -->
 <style>
 body {margin:0;background:#f6f9fc;color:#395873;font:13px/1.4 system-ui,sans-serif}
 #graph {height:calc(100vh - 95px)}
@@ -170,33 +173,88 @@ const accounts = {{ accounts | tojson }}, details = {{ details | tojson }};
 const data = {
   nodes: {{ nodes | tojson }}, edges: {{ edges | tojson }}
 };
-if (el("graph").clientWidth < 440) {
-  for (const node of data.nodes) {
-    node.x *= 0.72;
-    node.y *= 1.08;
-    node.font.size = 16;
+let network = null;
+let fittedOnce = false;
+let scaledNarrow = false;
+function initAndFit() {
+  const box = el("graph");
+  const rect = box.getBoundingClientRect();
+  if (rect.width < 40 || rect.height < 40) return;
+  if (!scaledNarrow && rect.width < 440) {
+    scaledNarrow = true;
+    for (const node of data.nodes) {
+      node.x *= 0.72;
+      node.y *= 1.08;
+      node.font.size = 16;
+    }
+    for (const edge of data.edges) edge.font.size = 15;
   }
-  for (const edge of data.edges) edge.font.size = 15;
+  if (!network) {
+    network = new vis.Network(box, data, {
+      physics:false, layout:{improvedLayout:false},
+      nodes:{margin:7,shapeProperties:{borderRadius:7},font:{face:"Arial"}},
+      edges:{arrows:{to:{enabled:true,scaleFactor:0.64}},
+             font:{face:"Arial",background:"#f6f9fc",strokeWidth:0}},
+      interaction:{selectConnectedEdges:false}
+    });
+    const hint = el("info").textContent;
+    network.on("click", ({nodes, edges}) => {
+      el("info").textContent = nodes.length ? "Счёт " + accounts[nodes[0]]
+        : edges.length ? details[edges[0]] : hint;
+    });
+    function zoom(factor) {
+      network.moveTo({scale:network.getScale() * factor,position:network.getViewPosition()});
+    }
+    el("more").onclick = () => zoom(1.35);
+    el("less").onclick = () => zoom(1/1.35);
+    el("all").onclick = () => network.fit();
+    {% if marked %}el("chain").onclick = () => network.fit({nodes:{{ marked | tojson }}});{% endif %}
+  }
+  if (!fittedOnce) {
+    network.setSize(rect.width + "px", rect.height + "px");
+    network.redraw();
+    network.fit();
+    fittedOnce = true;
+  }
 }
-const network = new vis.Network(el("graph"), data, {
-  physics:false, layout:{improvedLayout:false},
-  nodes:{margin:7,shapeProperties:{borderRadius:7},font:{face:"Arial"}},
-  edges:{arrows:{to:{enabled:true,scaleFactor:0.64}},
-         font:{face:"Arial",background:"#f6f9fc",strokeWidth:0}},
-  interaction:{selectConnectedEdges:false}
-});
-const hint = el("info").textContent;
-network.on("click", ({nodes, edges}) => {
-  el("info").textContent = nodes.length ? "Счёт " + accounts[nodes[0]]
-    : edges.length ? details[edges[0]] : hint;
-});
-function zoom(factor) {
-  network.moveTo({scale:network.getScale() * factor,position:network.getViewPosition()});
+requestAnimationFrame(initAndFit);
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => {
+    if (!fittedOnce) initAndFit();
+  }).observe(el("graph"));
 }
-el("more").onclick = () => zoom(1.35);
-el("less").onclick = () => zoom(1/1.35);
-el("all").onclick = () => network.fit();
-{% if marked %}el("chain").onclick = () => network.fit({nodes:{{ marked | tojson }}});{% endif %}
-requestAnimationFrame(() => network.fit());
+window.addEventListener("resize", () => {
+  if (!fittedOnce) {
+    initAndFit();
+  } else if (network) {
+    const rect = el("graph").getBoundingClientRect();
+    if (rect.width >= 40 && rect.height >= 40) {
+      network.setSize(rect.width + "px", rect.height + "px");
+      network.redraw();
+    }
+  }
+});
 </script></body></html>
 """
+
+
+def detect_communities(transactions: pd.DataFrame) -> list[dict]:
+    """Неориентированные связи. Учитываем кратность переводов, порядок стабилен."""
+    edges = Counter(tuple(sorted(pair)) for pair in zip(
+        transactions.sender_account, transactions.receiver_account) if pair[0] != pair[1])
+    if not edges:
+        return []
+    graph = nx.Graph()
+    graph.add_weighted_edges_from((a, b, n) for (a, b), n in sorted(edges.items()))
+    groups = sorted(tuple(sorted(g)) for g in nx.community.louvain_communities(graph, seed=42)
+                    if len(g) >= DEFAULT_CONFIG.community_min_size)
+    membership = {a: i for i, group in enumerate(groups) for a in group}
+    stats = [dict(accounts=g, count=0, total=0., max_score=0) for g in groups]
+    for row in transactions.itertuples(index=False):
+        i = membership.get(row.sender_account)
+        if i is not None and i == membership.get(row.receiver_account):
+            item = stats[i]
+            item["count"] += 1
+            item["total"] += row.amount
+            item["max_score"] = max(item["max_score"], row.risk_score)
+    return sorted(stats, key=lambda item: -item["total"])

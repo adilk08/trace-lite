@@ -17,10 +17,11 @@ def _app() -> AppTest:
 
 def _check_scores(app: AppTest, source: bytes, tmp_path: Path) -> None:
     assert not app.exception and not app.error
+    assert [tab.label for tab in app.tabs] == ["Данные", "Риски", "Граф"]
     output = tmp_path / "results.csv"
     export(source, output)
     saved = pd.read_csv(output, dtype={"transaction_id": str})
-    shown = app.dataframe[0].value
+    shown = app.tabs[1].dataframe[0].value
     assert shown.risk_score.is_monotonic_decreasing
     assert shown.transaction_id.is_unique
     pd.testing.assert_frame_equal(
@@ -32,18 +33,29 @@ def _check_scores(app: AppTest, source: bytes, tmp_path: Path) -> None:
 def test_demo_ui_scores_match_export_and_review_can_be_removed(tmp_path: Path) -> None:
     app = _app()
     _check_scores(app, DEMO_FILE.read_bytes(), tmp_path)
-    assert len(app.dataframe[0].value) == 1000
+    assert len(app.tabs[0].dataframe[0].value) == 1000
+    assert len(app.tabs[1].dataframe[0].value) == 1000
     assert any("Скор — подсказка, а не обвинение" in x.proto.body for x in app.get("html"))
-    assert app.get("iframe")
-    account = app.selectbox[-1].value
-    app.button[-1].click().run()
-    app.radio[0].set_value("На проверке").run()
-    assert app.dataframe[0].value.account_id.tolist() == [account]
-    app.radio[1].set_value("2 шага").run()
-    assert app.get("iframe") and not app.exception
-    app.button[-1].click().run()
+    assert app.tabs[2].get("iframe")
+    account = app.tabs[2].selectbox[-1].value
+    app.tabs[2].button[-1].click().run()
+    app.tabs[1].radio[0].set_value("На проверке").run()
+    assert app.tabs[1].dataframe[0].value.account_id.tolist() == [account]
+    app.tabs[2].radio[0].set_value("2 шага").run()
+    assert app.tabs[2].get("iframe") and not app.exception
+    app.tabs[2].button[-1].click().run()
     assert not app.exception and not app.session_state["marked"]
-    assert app.info
+    assert app.tabs[1].info
+
+
+def test_data_tab_filters_by_risk_level_and_query() -> None:
+    app = _app()
+    app.tabs[0].selectbox[0].set_value("высокий").run()
+    high_df = app.tabs[0].dataframe[0].value
+    assert len(high_df) == 91
+    assert (high_df["risk_score"] >= 70).all()
+    app.tabs[0].text_input[0].set_value("T000804").run()
+    assert app.tabs[0].dataframe[0].value["transaction_id"].tolist() == ["T000804"]
 
 
 def test_upload_replaces_data_and_rejects_bad_file(monkeypatch, tmp_path: Path) -> None:
@@ -59,11 +71,11 @@ def test_upload_replaces_data_and_rejects_bad_file(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: upload)
     app = _app()
     _check_scores(app, data, tmp_path)
-    app.radio[1].set_value("Вся цепочка").run()
-    graph = app.get("iframe")[0].proto.srcdoc.rsplit("<script>", 1)[1]
+    app.tabs[2].radio[0].set_value("Вся цепочка").run()
+    graph = app.tabs[2].get("iframe")[0].proto.srcdoc.rsplit("<script>", 1)[1]
     assert all(tx_id in graph for tx_id in ("0001", "0002", "0003"))
     assert "0004" not in graph
-    app.button[-1].click().run()
+    app.tabs[2].button[-1].click().run()
     assert app.session_state["marked"]
     upload = BytesIO(b"transaction_id,amount\nwrong,10")
     upload.name = "invalid.csv"
@@ -73,4 +85,18 @@ def test_upload_replaces_data_and_rejects_bad_file(monkeypatch, tmp_path: Path) 
     upload = None
     app.button[0].click().run()
     assert not app.exception and not app.session_state["marked"]
-    assert len(app.dataframe[0].value) == 1000
+    assert len(app.tabs[1].dataframe[0].value) == 1000
+
+
+def test_thresholds_and_report():
+    app = _app()
+    assert "Скачать отчёт по счёту" in [x.label for x in app.get("download_button")]
+    base = app.metric[0].value
+    app.slider(key="series_count").set_value(7).run()
+    assert not app.exception and int(app.metric[0].value) == int(base) - 16
+    assert "Скачать results_what_if.csv" in [x.label for x in app.get("download_button")]
+    next(x for x in app.button if x.label == "Сбросить пороги").click().run()
+    assert not app.exception and app.metric[0].value == base
+    saved = pd.read_csv(PROJECT_DIR / "results.csv").set_index("transaction_id")
+    shown = app.tabs[1].dataframe[0].value.set_index("transaction_id")
+    pd.testing.assert_series_equal(saved.risk_score.sort_index(), shown.risk_score.sort_index())

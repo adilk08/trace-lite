@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from html import escape
 
 import pandas as pd
@@ -9,11 +10,11 @@ import streamlit as st
 from streamlit.components.v1 import html
 
 from core.config import DEFAULT_CONFIG, REQUIRED_COLUMNS, RULE_COLLECT_WITHDRAW
-from core.graph import render_graph
+from core.graph import detect_communities, render_graph
 from core.load import DataValidationError, DatasetSummary, load_transactions
 from core.rules import format_amount, format_dt
 from core.score import AnalysisResult, analyze_transactions
-from export import DEMO_FILE, PROJECT_DIR, results_csv
+from export import DEMO_FILE, PROJECT_DIR, account_report_csv, results_csv
 
 
 def reset_demo() -> None:
@@ -66,6 +67,7 @@ def read_data(name: str, data: bytes) -> tuple[DatasetSummary, AnalysisResult]:
     state = st.session_state
     if state.get("source") != (name, data):
         loaded = load_transactions(data)
+        reset_thresholds()
         state.analysis = analyze_transactions(loaded.df)
         state.source = (name, data)
         state.summary = loaded.summary
@@ -78,7 +80,7 @@ def read_data(name: str, data: bytes) -> tuple[DatasetSummary, AnalysisResult]:
 
 
 def overview(name: str, summary: DatasetSummary, tx: pd.DataFrame) -> None:
-    high = int((tx.risk_score >= DEFAULT_CONFIG.high_risk_threshold).sum())
+    high = int((tx.risk_level == "высокий").sum())
     st.html(f"""
         <section class="overview">
           <div class="source">{escape(name)} <span>·</span>
@@ -148,7 +150,7 @@ def show_details(row: pd.Series, by_tx: bool) -> None:
         extra = (f"Операций — {row.tx_count} · Получено {format_amount(row.total_in)}"
                  f" · Отправлено {format_amount(row.total_out)}")
     reasons = "".join(f"<li>{escape(text)}</li>" for text in row.reasons)
-    score_class = "high" if row.risk_score >= DEFAULT_CONFIG.high_risk_threshold else "normal"
+    score_class = "high" if row.risk_level == "высокий" else "normal"
     st.html(f"""
        <div class="detail">
          <div class="heading">
@@ -203,6 +205,11 @@ def show_graph(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
             icon=":material/bookmark:" if marked else ":material/bookmark_add:",
             type="secondary" if marked else "primary", on_click=toggle_review, args=(account,),
         )
+        st.download_button(
+            "Скачать отчёт по счёту",
+            account_report_csv(analysis, account, finding.transaction_ids if finding else ()),
+            "account_report.csv", "text/csv", on_click="ignore",
+        )
     if marked:
         st.caption("Счёт в списке «На проверке». Отметка действует в текущей сессии для этого файла.")
     if finding and finding.rule_id == RULE_COLLECT_WITHDRAW:
@@ -229,6 +236,56 @@ def show_graph(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
         st.caption("Для выбранной строки основные правила не нашли цепочку.")
 
 
+def data_tab(summary: DatasetSummary, analysis: AnalysisResult, filename: str) -> None:
+    rev = st.session_state.revision
+    tx = analysis.transactions
+    st.subheader("Загруженные операции", anchor=False)
+    st.caption(
+        f"Отправителей — {format_amount(summary.sender_count)} · "
+        f"Получателей — {format_amount(summary.receiver_count)} · "
+        f"Уникальных счетов — {format_amount(summary.account_count)}"
+    )
+    with st.container(horizontal=True, vertical_alignment="center", key="data_filters"):
+        query = st.text_input(
+            "Поиск по таблице",
+            placeholder="ID, счёт, город или канал",
+            icon=":material/search:",
+            label_visibility="collapsed",
+            key=f"data_search_{rev}",
+        ).strip()
+        level = st.selectbox(
+            "Уровень риска",
+            ["Все уровни", "высокий", "средний", "низкий"],
+            label_visibility="collapsed",
+            key=f"data_level_{rev}",
+        )
+    filtered = tx
+    if level != "Все уровни":
+        filtered = filtered[filtered["risk_level"] == level]
+    if query:
+        search_cols = ["transaction_id", "sender_account", "receiver_account", "city", "channel"]
+        filtered = filtered.loc[
+            pd.concat(
+                [filtered[c].astype(str).str.contains(query, case=False, regex=False) for c in search_cols],
+                axis=1,
+            ).any(axis=1)
+        ]
+    st.caption(f"Показано операций: {len(filtered)} из {len(tx)}.")
+    if filtered.empty:
+        st.info("По выбранным условиям операций нет. Измените поиск или фильтр уровня риска.")
+    else:
+        transaction_table(filtered)
+    st.download_button(
+        f"Скачать {filename}",
+        results_csv(tx),
+        filename,
+        "text/csv",
+        on_click="ignore",
+        icon=":material/download:",
+        key=f"download_results_data_{rev}",
+    )
+
+
 def transaction_table(tx: pd.DataFrame) -> None:
     labels = {
         "transaction_id": "Операция", "risk_score": "Скор", "sender_account": "Откуда",
@@ -236,7 +293,66 @@ def transaction_table(tx: pd.DataFrame) -> None:
         "channel": "Канал", "city": "Город", "sender_account_age_days": "Возраст счёта, дней",
         "reasons_text": "Причины",
     }
-    st.dataframe(tx[list(labels)], column_config=labels, hide_index=True)
+    st.dataframe(tx[list(labels)], column_config=labels, hide_index=True, width="stretch")
+
+
+def reset_thresholds():
+    for key in ("transit_limit", "withdraw_percent", "high_limit", "series_count"):
+        st.session_state.pop(key, None)
+
+
+def scenario(base: AnalysisResult):
+    default = DEFAULT_CONFIG
+    with st.expander("Что если: настройка порогов"):
+        left, right = st.columns(2)
+        config = replace(
+            default,
+            transit_min_incoming_amount=left.slider(
+                "Транзит от, ₸", 10_000, 1_000_000, int(default.transit_min_incoming_amount),
+                10_000, key="transit_limit"),
+            collect_withdraw_min_out_ratio=left.slider(
+                "Доля вывода, %", 10, 100, round(default.collect_withdraw_min_out_ratio * 100),
+                key="withdraw_percent") / 100,
+            high_risk_threshold=right.slider(
+                "Высокий риск от", default.medium_risk_threshold + 1, default.score_max,
+                default.high_risk_threshold, key="high_limit"),
+            structuring_min_count=right.slider(
+                "Переводов ниже порога от", 2, 12, default.structuring_min_count, key="series_count"),
+        )
+        st.button("Сбросить пороги", on_click=reset_thresholds)
+        changed = config != default
+        result = analyze_transactions(base.transactions[list(REQUIRED_COLUMNS)], config=config) if changed else base
+
+        def high_ids(data):
+            tx = data.transactions
+            return set(tx.loc[tx.risk_level == "высокий", "transaction_id"])
+
+        before, after = high_ids(base), high_ids(result)
+        st.metric(f"Операций с высоким риском ({config.high_risk_threshold}+)", len(after),
+                  delta=len(after) - len(before))
+        st.caption(f"Добавлено {len(after - before)} · исключено {len(before - after)}")
+
+    return result, "results_what_if.csv" if changed else "results.csv"
+
+
+def communities(tx):
+    with st.expander("Сообщества счетов"):
+        st.caption("Группы от трёх счетов по связям высокого риска. Оборот учитывает только переводы внутри группы.")
+        groups = detect_communities(tx[tx.risk_level == "высокий"])
+        if not groups:
+            st.caption("Группы не найдены.")
+            return
+        table = [{"Счетов": len(g["accounts"]), "Операций": g["count"],
+                  "Оборот, ₸": g["total"], "Макс. скор": g["max_score"],
+                  "Счета": ", ".join(g["accounts"])} for g in groups]
+        selection = st.dataframe(table, hide_index=True, on_select="rerun",
+                                 selection_mode="single-row", width="stretch")
+        st.caption("Выберите строку, чтобы открыть граф группы.")
+        if selection.selection.rows and selection.selection.rows[0] < len(groups):
+            group = groups[selection.selection.rows[0]]["accounts"]
+            mask = tx.sender_account.isin(group) & tx.receiver_account.isin(group)
+            ids = tuple(tx.loc[mask & tx.risk_level.eq("высокий"), "transaction_id"])
+            html(render_graph(tx, group[0], highlight_ids=ids, chain_only=True), height=430)
 
 
 def main() -> None:
@@ -248,22 +364,40 @@ def main() -> None:
         st.error("Не удалось загрузить данные. Проверьте файл или откройте демо-данные.")
         st.text(str(exc))
         return
-    overview(name, summary, analysis.transactions)
-    left, right = st.columns([1, 1.45], gap="medium")
-    with left:
-        with st.container(border=True, key="ranking"):
-            row, by_tx = risk_list(analysis)
-        st.download_button(
-            "Скачать results.csv", results_csv(analysis.transactions),
-            "results.csv", "text/csv", on_click="ignore", icon=":material/download:", width="stretch",
-        )
-    with right:
+    summary_slot = st.container()
+    tab_data, tab_risks, tab_graph = st.tabs(["Данные", "Риски", "Граф"])
+    with tab_risks:
+        analysis, filename = scenario(analysis)
+        with summary_slot:
+            overview(name, summary, analysis.transactions)
+            if filename != "results.csv":
+                st.warning("Пороги изменены для всех вкладок этой сессии. Выгрузка — results_what_if.csv.")
+        left, right = st.columns([1, 1.35], gap="medium")
+        with left:
+            with st.container(border=True, key="ranking"):
+                row, by_tx = risk_list(analysis)
+            st.download_button(
+                f"Скачать {filename}", results_csv(analysis.transactions),
+                filename, "text/csv", on_click="ignore", icon=":material/download:",
+                width="stretch", key=f"download_results_risks_{st.session_state.revision}",
+            )
+        with right:
+            if row is not None:
+                with st.container(border=True, key="review"):
+                    show_details(row, by_tx)
+                    st.caption("Связи и цепочку выбранной строки откройте во вкладке «Граф».")
+    with tab_data:
+        with st.container(border=True, key="dataset"):
+            data_tab(summary, analysis, filename)
+    with tab_graph:
         if row is not None:
-            with st.container(border=True, key="review"):
+            with st.container(border=True, key="graph_panel"):
                 show_details(row, by_tx)
                 show_graph(analysis, row, by_tx)
-    with st.expander("Таблица всех операций"):
-        transaction_table(analysis.transactions)
+        else:
+            st.info("Выберите операцию или счёт во вкладке «Риски», чтобы построить граф.")
+
+        communities(analysis.transactions)
 
 
 if __name__ == "__main__":
