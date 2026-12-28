@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 from streamlit.components.v1 import html
 
-from core.config import DEFAULT_CONFIG, REQUIRED_COLUMNS, RULE_COLLECT_WITHDRAW
+from core.config import DEFAULT_CONFIG, NEAR_COLLECT, REQUIRED_COLUMNS, RULE_COLLECT_WITHDRAW
 from core.flow import connected_ids
 from core.graph import RISK_COLORS, account_histories, detect_communities, render_graph
 from core.load import DataValidationError, DatasetSummary, load_transactions
@@ -17,7 +17,7 @@ from core.metrics import account_metrics
 from core.rules import format_amount, format_dt, format_duration_minutes
 from core.trail import BACKWARD, BOTH, FORWARD, MAX_ROWS, build_trail
 from core.trail_graph import render_trail_graph
-from core.score import AnalysisResult, analyze_transactions
+from core.score import AnalysisResult, analyze_transactions, reclassify
 from export import DEMO_FILE, PROJECT_DIR, account_report_csv, results_csv, review_csv
 
 
@@ -93,10 +93,20 @@ def overview(name: str, summary: DatasetSummary, tx: pd.DataFrame) -> None:
           <div class="stats">
             <div>Операций<b>{format_amount(summary.transaction_count)}</b></div>
             <div>Счетов<b>{format_amount(summary.account_count)}</b></div>
-            <div>Общая сумма<b>{format_amount(summary.total_amount)}</b></div>
+            <div>Общая сумма, ₸<b>{format_amount(summary.total_amount)}</b></div>
             <div>Операций с высоким риском<b>{format_amount(high)}</b></div>
           </div>
         </section>""")
+
+
+def table_style(frame: pd.DataFrame):
+    """Streamlit рисует ячейки на canvas, поэтому задаём их цвета через Styler."""
+    if frame.size > pd.get_option("styler.render.max_elements"):
+        return frame
+    money = {key: format_amount for key in ("amount", "Оборот, ₸") if key in frame}
+    return frame.style.format(money, precision=2).set_properties(**{
+        "background-color": "#1E2024", "color": "#FFFCF6",
+    })
 
 
 def risk_list(analysis: AnalysisResult) -> tuple[pd.Series | None, bool]:
@@ -148,7 +158,7 @@ def risk_list(analysis: AnalysisResult) -> tuple[pd.Series | None, bool]:
     ]
     st.caption(f"Строк — {len(table)}. Выберите строку для разбора.")
     event = st.dataframe(
-        table, hide_index=True, height=min(397, 39 + 44 * len(table)), row_height=44,
+        table_style(table), hide_index=True, height=min(397, 39 + 44 * len(table)), row_height=44,
         column_config={
             "risk_score": st.column_config.NumberColumn("Скор", width=57),
             field: st.column_config.TextColumn("Операция" if by_tx else "Счёт", width=101),
@@ -179,6 +189,8 @@ def show_details(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
     tx = row if by_tx else analysis.transactions.loc[analysis.transactions.transaction_id.eq(tid)].iloc[0]
     typical = (f"Обычно переводит {format_amount(signals.typical)} ₸ (прошлых переводов — {signals.observations})"
                if signals.typical is not None else "Первый перевод отправителя в файле")
+    if tx.sender_account == tx.receiver_account:
+        typical = "Самоперевод исключён из истории"
     pause = (f"Поступления покрывают {format_amount(tx.amount * flow.covered)} ₸ ({flow.covered:.1%}). "
              f"Эти деньги лежали в среднем {flow.t_out:.1f} мин."
              if flow.t_out is not None else "Подходящих поступлений за 24 часа нет.")
@@ -191,7 +203,7 @@ def show_details(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
         f"{name} +{points:.1f}" for name, points in sorted(parts.items(), key=lambda p: -p[1])
     ) or "Нет дополнительных баллов"
     reasons = "".join(f"<li>{escape(text)}</li>" for text in row.reasons)
-    score_class = "high" if row.risk_level == "высокий" else "normal"
+    score_class = "high" if row.risk_level == "высокий" else "medium" if row.risk_level == "средний" else "normal"
     st.html(f"""
        <div class="detail">
          <div class="heading">
@@ -252,13 +264,13 @@ def select_party(analysis: AnalysisResult, row: pd.Series, section: str) -> str:
 
 def graph_legend():
     labels = ("0–39", "40–69", "70–84", "85–99")
-    legend = " &nbsp; ".join(f'<span style="color:{color}">●</span> {label}'
+    legend = " &nbsp; ".join(f'<span class="dot" style="background:{color}"></span> {label}'
                              for color, label in zip(RISK_COLORS, labels))
     st.html(f'<div class="legend">{legend} · Выбранный счёт выделен обводкой</div>')
 
 
 def show_graph(analysis: AnalysisResult, row: pd.Series, by_tx: bool, trail_mode: bool) -> None:
-    main = [f for f in analysis.findings if f.is_main]
+    main = [f for f in analysis.findings if f.is_main or f.is_near]
     if by_tx:
         options = [f for f in main if row.transaction_id in f.transaction_ids]
     else:
@@ -301,7 +313,7 @@ def show_graph(analysis: AnalysisResult, row: pd.Series, by_tx: bool, trail_mode
     if trail_mode:
         show_metrics(analysis.transactions, account)
         return
-    if finding and finding.rule_id == RULE_COLLECT_WITHDRAW:
+    if finding and finding.rule_id in {RULE_COLLECT_WITHDRAW, NEAR_COLLECT}:
         in_collection = analysis.transactions.transaction_id.isin(finding.metadata["in_tx_ids"])
         if account in set(analysis.transactions.loc[in_collection, "sender_account"]):
             st.caption("За отправку денег сборщику риск счёта не повышается.")
@@ -312,7 +324,7 @@ def show_graph(analysis: AnalysisResult, row: pd.Series, by_tx: bool, trail_mode
         view = st.radio("Радиус графа", views, horizontal=True, label_visibility="collapsed", key="radius")
         graph_legend()
     graph = render_graph(analysis.transactions, account, 2 if view == "2 шага" else 1, active,
-                         chain_only=view == "Вся цепочка", **context)
+                         chain_only=view == "Вся цепочка", theme=st.context.theme.type, **context)
     html(graph, height=430, scrolling=False)
     if active:
         with st.expander(f"Все операции цепочки · {len(active)}"):
@@ -385,7 +397,7 @@ def transaction_table(tx: pd.DataFrame) -> None:
         "channel": "Канал", "city": "Город", "sender_account_age_days": "Возраст счёта, дней",
         "reasons_text": "Причины",
     }
-    st.dataframe(tx[list(labels)], column_config=labels, hide_index=True, width="stretch")
+    st.dataframe(table_style(tx[list(labels)]), column_config=labels, hide_index=True, width="stretch")
 
 
 def explain_routine(tx: pd.DataFrame) -> None:
@@ -493,14 +505,14 @@ def show_trail(tx: pd.DataFrame, account: str, transaction_id: str | None, conte
     html(render_trail_graph(rows, count, theme=st.context.theme.type, account=account, **context),
          height=480 if len(rows) > 1 else 240, scrolling=False)
     st.markdown("**Хронология переводов**")
-    st.dataframe(trail.frame(), hide_index=True, width="stretch")
+    st.dataframe(table_style(trail.frame()), hide_index=True, width="stretch")
     st.download_button("Скачать след", trail.csv(), "money_trail.csv",
                        "text/csv", on_click="ignore", icon=":material/download:")
     return tuple(r.transaction_id for r in rows)
 
 
 def reset_thresholds():
-    for key in ("transit_limit", "withdraw_percent", "high_limit", "series_count"):
+    for key in ("transit_limit", "withdraw_percent", "high_limit", "series_count", "scenario_result", "scenario_config"):
         st.session_state.pop(key, None)
 
 
@@ -508,6 +520,10 @@ def scenario(base: AnalysisResult):
     default = DEFAULT_CONFIG
     with st.expander("Что если: настройка порогов"):
         left, right = st.columns(2)
+        high = right.slider(
+            "Высокий риск от", default.medium_risk_threshold + 1, default.score_max,
+            default.high_risk_threshold, key="high_limit")
+        right.caption("Порог меняет только счётчик тревог и цвета уровней. Сами баллы не пересчитываются.")
         config = replace(
             default,
             transit_min_incoming_amount=left.slider(
@@ -516,15 +532,23 @@ def scenario(base: AnalysisResult):
             collect_withdraw_min_out_ratio=left.slider(
                 "Доля вывода, %", 10, 100, round(default.collect_withdraw_min_out_ratio * 100),
                 key="withdraw_percent") / 100,
-            high_risk_threshold=right.slider(
-                "Высокий риск от", default.medium_risk_threshold + 1, default.score_max,
-                default.high_risk_threshold, key="high_limit"),
+            high_risk_threshold=high,
             structuring_min_count=right.slider(
                 "Переводов ниже порога от", 2, 12, default.structuring_min_count, key="series_count"),
         )
         st.button("Сбросить пороги", on_click=reset_thresholds)
         changed = config != default
-        result = analyze_transactions(base.transactions[list(REQUIRED_COLUMNS)], config=config) if changed else base
+        rules = replace(config, high_risk_threshold=default.high_risk_threshold)
+        state = st.session_state
+        result = base
+        if rules != default:
+            # Сохраняем только последний вариант правил в сессии текущего файла.
+            if state.get("scenario_config") != rules:
+                state.scenario_result = analyze_transactions(base.transactions[list(REQUIRED_COLUMNS)], config=rules)
+                state.scenario_config = rules
+            result = state.scenario_result
+        if config.high_risk_threshold != default.high_risk_threshold:
+            result = reclassify(result, config)
 
         def high_ids(data):
             tx = data.transactions
@@ -549,14 +573,15 @@ def communities(analysis):
         table = [{"Счетов": len(g["accounts"]), "Операций": g["count"],
                   "Оборот, ₸": g["total"], "Макс. скор": g["max_score"],
                   "Счета": ", ".join(g["accounts"])} for g in groups]
-        selection = st.dataframe(table, hide_index=True, on_select="rerun",
+        selection = st.dataframe(table_style(pd.DataFrame(table)), hide_index=True, on_select="rerun",
                                  selection_mode="single-row", width="stretch")
         st.caption("Выберите строку, чтобы открыть граф группы.")
         if selection.selection.rows and selection.selection.rows[0] < len(groups):
             group = groups[selection.selection.rows[0]]["accounts"]
             mask = tx.sender_account.isin(group) & tx.receiver_account.isin(group)
             ids = tuple(tx.loc[mask & tx.risk_level.eq("высокий"), "transaction_id"])
-            html(render_graph(tx, group[0], highlight_ids=ids, chain_only=True, **graph_context(analysis)), height=430)
+            html(render_graph(tx, group[0], highlight_ids=ids, chain_only=True,
+                              theme=st.context.theme.type, **graph_context(analysis)), height=430, scrolling=False)
 
 
 def main() -> None:
@@ -604,6 +629,8 @@ def main() -> None:
                     "Вид графа", ["Схема", "След денег"], horizontal=True,
                     label_visibility="collapsed", key="graph_mode",
                 )
+                st.caption("„Схема“ строит связи по очередям FIFO (один приход расходуется один раз, окно 24 ч). "
+                           "„След денег“ — ручной поиск маршрутов по времени и сумме с гибким окном.")
                 if mode != "След денег":
                     show_details(analysis, row, by_tx)
                 show_graph(analysis, row, by_tx, mode == "След денег")

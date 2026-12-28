@@ -1,4 +1,4 @@
-"""Непрерывные признаки для ранжирования внутри двух диапазонов скора."""
+"""Непрерывные признаки для ранжирования внутри трёх диапазонов скора."""
 
 from __future__ import annotations
 
@@ -58,9 +58,11 @@ def combine(values: dict[str, float], config: RulesConfig = DEFAULT_CONFIG) -> t
     return weighted, 1 - prod(1 - v for v in weighted.values())
 
 
-def rank(z: float, main: bool, config: RulesConfig = DEFAULT_CONFIG) -> int:
+def rank(z: float, main: bool, config: RulesConfig = DEFAULT_CONFIG, *, near: bool = False) -> int:
     if main:
         return config.alert_base + round((config.score_max - config.alert_base) * z)
+    if near:
+        return config.near_base + round((config.alert_base - 1 - config.near_base) * z)
     return round((config.alert_base - 1) * z)
 
 
@@ -82,11 +84,22 @@ def compute_signals(
     if not rows:
         return {}
     # Фоновая норма всего файла. Личная история строится только по предыдущим переводам.
-    center, spread = _location_scale([log10(r.amount) for r in rows])
+    ordinary = [log10(r.amount) for r in rows if r.sender != r.receiver]
+    center, spread = _location_scale(ordinary) if ordinary else (0., 0.)
     history = defaultdict(_History)
     result = {}
     total_windows = 0
-    for index, row in enumerate(rows):
+    index = 0
+    for row in rows:
+        flow = flows[row.tx_id]
+        if row.sender == row.receiver:
+            # Только собственные признаки строки. Даже фоновые нормы остаются прежними.
+            size, _, _ = movement(row.amount, flow, config)
+            values = dict.fromkeys(dict(config.signal_weights), 0.)
+            values["Размер"] = size
+            weighted, z = combine(values, config)
+            result[row.tx_id] = Signals(weighted, z, None, 0, flow)
+            continue
         h = history[row.sender]
         n = len(h.amounts)
         value = log10(row.amount)
@@ -108,9 +121,9 @@ def compute_signals(
             hours = (row.ts_ns - h.last_ns) / HOUR_NS
             geo = _distance_km(first, second) / hours > config.travel_speed_kmh
 
-        flow = flows[row.tx_id]
         size, heat, path = movement(row.amount, flow, config)
-        new = row.receiver not in h.recipients and row.amount >= config.new_recipient_min_amount
+        new = (n >= config.prior_size and row.receiver not in h.recipients
+               and row.amount >= config.new_recipient_min_amount)
         night = config.night_start_hour <= row.ts.hour < config.night_end_hour
         young = row.age_days < config.young_account_max_days
         weighted, z = combine({
@@ -122,6 +135,7 @@ def compute_signals(
         h.amounts.append(value)
         h.recent.append(row.ts_ns)
         h.frequency_sum += frequency
+        index += 1
         total_windows += frequency
         h.recipients.add(row.receiver)
         h.city = row.city.strip().casefold()

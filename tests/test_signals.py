@@ -61,7 +61,7 @@ def test_history_new_pair_and_context_alone():
                     age_days=2, city="Алматы" if i == 0 else "Астана") for i in range(2)]
     a = analyze_transactions(make_df(rows))
     first, second = a.signals["0"], a.signals["1"]
-    assert first.values["Новый получатель"] > 0 == second.values["Новый получатель"]
+    assert first.values["Новый получатель"] == 0 == second.values["Новый получатель"]
     assert first.values["География"] == 0 < second.values["География"]
     assert second.values["Контекст"] > 0
     assert second.typical == pytest.approx(100000) and second.observations == 1

@@ -156,3 +156,12 @@ def test_full_flow_from_middle_and_card_mark():
     assert "История переводов" in app.tabs[2].get("iframe")[0].proto.srcdoc
     app.button(key="mark_graph").click().run()
     assert not app.exception and not app.session_state["marked"]
+
+
+def test_what_if_high_does_not_rescore():
+    app = _app()
+    before = app.tabs[1].dataframe[0].value.set_index("transaction_id").risk_score.copy()
+    app.slider(key="high_limit").set_value(99).run()
+    assert not app.exception and int(app.metric[0].value) == 0
+    assert any("Сами баллы не пересчитываются" in c.value for c in app.caption)
+    pd.testing.assert_series_equal(before, app.tabs[1].dataframe[0].value.set_index("transaction_id").risk_score)

@@ -70,7 +70,7 @@ def test_split(income, amounts, end, hit):
 ])
 def test_velocity(age, delay, out, hit):
     rows = [tx(1, 600, 150000), tx(2, 600 + delay, out, "b", "c", age)]
-    assert (check(rows, "new_account_velocity", hit).max() >= 70) == hit
+    assert check(rows, "new_account_velocity", hit).max() < 70
 
 
 def test_young_alone():

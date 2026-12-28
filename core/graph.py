@@ -14,9 +14,9 @@ from pyvis.network import Network
 from core.config import DEFAULT_CONFIG
 from core.rules import format_amount, format_dt
 
-FOCUS = "#087873"
-CHAIN = "#d14d34"
-RISK_COLORS = ("#17764f", "#e6bf25", "#ed822c", "#bf3544")
+FOCUS = "#FFFCF6"
+CHAIN = "#4D0909"
+RISK_COLORS = ("#17764f", "#e6bf25", "#ed822c", CHAIN)
 
 
 def risk_color(score: int) -> str:
@@ -53,14 +53,14 @@ def history_panel(ids, account_scores, histories) -> str:
 
 
 HISTORY_STYLE = """
-#history {background:var(--card,white);border-top:1px solid var(--border,#cad9e3);
+#history {background:var(--card,#1E2024);border-top:1px solid var(--border,#32353D);
           padding:4px 10px;box-sizing:border-box;height:min(40vh,180px);flex-shrink:0}
 #history div {display:flex;align-items:center;justify-content:space-between;gap:4px}
 #history strong {overflow-wrap:anywhere;max-height:32px;overflow:auto}
-#history button {cursor:pointer;border:1px solid var(--border,#cad9e3);border-radius:7px;
+#history button {cursor:pointer;border:1px solid var(--border,#32353D);border-radius:7px;
                  background:transparent;color:inherit;min-width:36px;height:34px;font-size:20px}
 #history ol {margin:0;padding:0;list-style:none;overflow:auto;max-height:calc(100% - 34px)}
-#history li {overflow-wrap:anywhere;padding:5px 1px;border-bottom:1px solid var(--border,#e1eaf3)}
+#history li {font-family:ui-monospace,"Noto Sans Mono",monospace;overflow-wrap:anywhere;padding:5px 1px;border-bottom:1px solid var(--border,#32353D)}
 """
 
 
@@ -149,8 +149,8 @@ def _chain_positions(graph: nx.MultiDiGraph) -> dict[str, tuple[int, int]]:
     if nx.is_directed_acyclic_graph(graph):
         layers = list(nx.topological_generations(graph))
         if len(layers[0]) == len(layers[-1]) == 1:
-            return {n: (round((i - (len(layer) - 1) / 2) * 155),
-                        round((j - (len(layers) - 1) / 2) * 145))
+            return {n: (round((i - (len(layer) - 1) / 2) * 230),
+                        round((j - (len(layers) - 1) / 2) * 118))
                     for j, layer in enumerate(layers) for i, n in enumerate(sorted(layer))}
     center = max(graph, key=graph.degree)
     if len(set(graph.to_undirected(as_view=True)[center])) == len(graph) - 1:
@@ -167,6 +167,7 @@ def render_graph(
     highlight_ids: tuple[str, ...] = (),
     *,
     chain_only: bool = False,
+    theme: str = "dark",
     account_scores: dict[str, int] | None = None,
     histories: dict[str, list[str]] | None = None,
 ) -> str:
@@ -189,16 +190,16 @@ def render_graph(
             for node in (u, v):
                 account_scores[node] = max(account_scores[node], attrs["risk_score"])
     for node, (x, y) in positions.items():
-        border = FOCUS if node == account else CHAIN if node in marked else "#a5b9c9"
-        bg = FOCUS if node == account else "#fff4ef" if node in marked else "#ffffff"
+        bg = FOCUS if node == account else CHAIN if node in marked else "#1E2024"
         if account_scores is not None:
-            bg = border = risk_color(account_scores.get(node, 0))
-        white = bg in (FOCUS, RISK_COLORS[0], RISK_COLORS[3])
+            bg = risk_color(account_scores.get(node, 0))
+        border = FOCUS if bg in (RISK_COLORS[2], CHAIN) else bg
+        white = bg not in (FOCUS, RISK_COLORS[1], RISK_COLORS[2])
         net.add_node(
             ids[node], label=node if len(node) <= 15 else node[:6] + "…" + node[-6:],
-            x=x, y=y, shape="box", borderWidth=1.3, borderWidthSelected=4,
-            color={"background": bg, "border": border, "highlight": {"background": bg, "border": "#142e48"}},
-            font={"color": "#ffffff" if white else "#142e48", "size": 14},
+            x=x, y=y, shape="box", borderWidth=1.8 if bg == CHAIN else 1.3, borderWidthSelected=4,
+            color={"background": bg, "border": border, "highlight": {"background": bg, "border": FOCUS}},
+            font={"color": FOCUS if white else "#14120e", "size": 14},
         )
 
     # Разводим параллельные и встречные стрелки, сохраняя отдельные суммы.
@@ -211,22 +212,23 @@ def render_graph(
         seen[pair] += 1
         active = key in selected
         amount = format_amount(attrs["amount"])
-        color = CHAIN if active else "#95aebf"
+        color = CHAIN if active else "#B8B3AA"
         detail = f"{key} · {format_dt(attrs['timestamp'])} · {u} → {v} · {amount} ₸"
         if attrs["risk_score"] is not None:
             color = risk_color(attrs["risk_score"])
             detail += f" · скор {attrs['risk_score']}"
         details.append(detail)
         net.add_edge(
-            ids[u], ids[v], id=i, label=amount, width=3 if active else 1.5, selectionWidth=3,
+            ids[u], ids[v], id=i, label=amount, width=3.5 if active else 2, selectionWidth=3,
             color={"color": color, "highlight": color, "inherit": False},
-            font={"color": "#142e48" if active else "#405e76", "size": 13},
+            font={"color": FOCUS, "size": 13},
             smooth=False if not offset else {
                 "type": "curvedCW" if offset > 0 else "curvedCCW",
                 "roundness": abs(offset) * 1.3 / counts[pair],
             },
         )
     return net.templateEnv.from_string(_TEMPLATE).render(
+        theme="light" if theme == "light" else "dark",
         nodes=net.nodes, edges=net.edges, initial=ids.get(account), details=details,
         history=history_panel(ids, account_scores, histories),
         history_style=HISTORY_STYLE, history_script=HISTORY_SCRIPT,
@@ -237,19 +239,20 @@ def render_graph(
 # Штатный шаблон PyVis подключает Bootstrap из сети даже в режиме in_line.
 # Берём vis-network прямо из PyVis. Поля CSV передаются через tojson и textContent.
 _TEMPLATE = """
-<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<!doctype html><html lang="ru" class="{{ theme }}"><head><meta charset="utf-8">
 <meta name="author" content="всеmogущие · quatathon">
 <!-- vsmg:cbe58f5b69a2 -->
 <style>
-body {margin:0;background:#f6f9fc;color:#395873;font:13px/1.4 system-ui,sans-serif}
+body {margin:0;background:#030305;color:#FFFCF6;font:13px/1.4 "Noto Sans","Segoe UI",sans-serif;color-scheme:dark}
+#info {color:#B8B3AA}
 #graph {height:calc(100vh - 95px)}
 body.reading #graph {height:calc(100vh - 51px - min(40vh,180px))}
 body.reading #info {display:none}
 {{ history_style | safe }}
 nav {display:flex;gap:5px;justify-content:center;padding:6px 0}
-button {border:1px solid #cad9e3;color:#142e48;background:white;border-radius:8px;
+button {border:1px solid #32353D;color:#FFFCF6;background:#1E2024;border-radius:8px;
   min-width:38px;height:38px;font:inherit;cursor:pointer;touch-action:manipulation}
-button:hover {background:#e4f4f1}
+button:hover,button:focus-visible {outline:1px solid #FFFCF6}
 #more,#less {font-size:21px}
 #info {text-align:center;padding:0 8px;overflow:auto;max-height:43px;overflow-wrap:anywhere}
 </style>
@@ -295,19 +298,45 @@ function initAndFit() {
   if (!scaledNarrow && rect.width < 440) {
     scaledNarrow = true;
     for (const node of data.nodes) {
-      node.x *= 0.72;
-      node.y *= 1.08;
-      node.font.size = 16;
+      node.x *= 0.80;
+      node.y *= 1.02;
+      node.font.size = 15;
     }
-    for (const edge of data.edges) edge.font.size = 15;
+    for (const edge of data.edges) edge.font.size = 14;
   }
   if (!network) {
     network = new vis.Network(box, data, {
       physics:false, layout:{improvedLayout:false},
-      nodes:{margin:7,shapeProperties:{borderRadius:7},font:{face:"Arial"}},
+      nodes:{margin:7,shapeProperties:{borderRadius:7},font:{face:"ui-monospace, Noto Sans Mono, monospace"}},
       edges:{arrows:{to:{enabled:true,scaleFactor:0.64}},
-             font:{face:"Arial",background:"#f6f9fc",strokeWidth:0}},
+             font:{face:"ui-monospace, Noto Sans Mono, monospace",background:"#030305",strokeWidth:0}},
       interaction:{selectConnectedEdges:false}
+    });
+    // Для линий и наконечников vis-network используем их же контур.
+    // Рисуем кремовую подложку только во время кадра на этом холсте.
+    network.on("beforeDrawing", ctx => {
+      const stroke = ctx.stroke;
+      function outline(width) {
+        ctx.save();
+        ctx.strokeStyle = "#FFFCF6";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = width;
+        stroke.call(ctx);
+        ctx.restore();
+      }
+      ctx.stroke = function(...args) {
+        if (ctx.strokeStyle === "#4d0909") outline(ctx.lineWidth + 3);
+        stroke.apply(ctx, args);
+      };
+      const fill = ctx.fill;
+      ctx.fill = function(...args) {
+        if (ctx.fillStyle === "#4d0909") outline(3);
+        fill.apply(ctx, args);
+      };
+    });
+    network.on("afterDrawing", ctx => {
+      delete ctx.stroke;
+      delete ctx.fill;
     });
     const hint = el("info").textContent;
     resetSelection();

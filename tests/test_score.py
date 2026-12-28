@@ -124,7 +124,7 @@ def test_false_positive_single_large_transfer_below_70() -> None:
     ]
     result = analyze_transactions(make_df(rows), DEFAULT_CONFIG)
     score = int(result.transactions.loc[0, "risk_score"])
-    assert score == 19  # Размер, новая пара и слабый контекст без основного правила
+    assert score == 13  # Размер и слабый контекст, для новизны пока нет истории
     assert score < 70
 
 
@@ -165,7 +165,7 @@ def test_payer_keeps_independent_transit_on_same_payment() -> None:
     ]
     result = analyze_transactions(make_df(rows))
     payer = result.accounts.set_index("account_id").loc["intermediary"]
-    assert payer.risk_score == 86 and payer.flagged_tx_count == 2
+    assert payer.risk_score == 85 and payer.flagged_tx_count == 2
     assert payer.triggered_rules == ["Транзит", "Быстрый оборот нового счёта", "Молодой счёт"]
     assert "Сбор и вывод" not in payer.reasons_text
 
@@ -199,5 +199,5 @@ def test_account_sorting_prioritizes_primary_actor_on_tie() -> None:
     ]
     res = analyze_transactions(make_df(rows))
     assert res.accounts.iloc[0]["account_id"] == "MULE"
-    assert res.accounts.iloc[0]["risk_score"] == 81
+    assert res.accounts.iloc[0]["risk_score"] == 80
     assert res.accounts.iloc[0]["primary_main_hits"] == 1

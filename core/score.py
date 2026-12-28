@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pandas as pd
 
 from core.config import (
+    ALERT_RULES, NEAR_COLLECT,
     AMOUNT_BASED_RULES,
     DEFAULT_CONFIG,
     RULE_AMOUNT_ANOMALY,
@@ -32,6 +33,20 @@ class AnalysisResult:
     findings: list[RuleFinding]
     flows: dict[str, Flow] = field(default_factory=dict)
     signals: dict[str, Signals] = field(default_factory=dict)
+    participant_scores: dict[str, list[int]] = field(default_factory=dict)
+
+
+def reclassify(base: AnalysisResult, config: RulesConfig) -> AnalysisResult:
+    """Только уровни и счётчики, со скором каждого участника после защиты плательщиков."""
+    def relabel(table):
+        levels = table.risk_score.map(lambda value: classify_risk_level(value, config))
+        return table.assign(risk_level=levels)
+
+    accounts = relabel(base.accounts)
+    accounts["flagged_tx_count"] = accounts.account_id.map(
+        lambda account: sum(v >= config.high_risk_threshold for v in base.participant_scores[account])
+    )
+    return replace(base, transactions=relabel(base.transactions), accounts=accounts)
 
 
 def classify_risk_level(score: int, config: RulesConfig = DEFAULT_CONFIG) -> str:
@@ -63,18 +78,19 @@ def _score_transaction_findings(
 ) -> tuple[int, str, str, int, int, list[str], list[str]]:
     # Баллы прежних правил задают порядок объяснений. Надбавки в v2
     # определяются только непрерывными сигналами, без старых +10 и +15.
-    main = [f for f in tx_findings if f.is_main]
-    top_main = min(main, key=lambda f: (-f.score, f.rule_id), default=None)
+    main = [f for f in tx_findings if f.rule_id in ALERT_RULES]
+    near = [f for f in tx_findings if f.is_near] if not main else []
+    top_main = min(main or near, key=lambda f: (-f.score, f.rule_id), default=None)
     if top_main and top_main.rule_id in AMOUNT_BASED_RULES:
         tx_findings = [f for f in tx_findings if f.rule_id != RULE_AMOUNT_ANOMALY]
-    main_score = config.alert_base if top_main else 0
-    score = rank(z, bool(top_main), config)
+    main_score = config.alert_base if main else config.near_base if near else 0
+    score = rank(z, bool(main), config, near=bool(near))
     helper_score = score - main_score
     level = classify_risk_level(score, config)
 
     ordered = sorted(
         tx_findings,
-        key=lambda f: (not f.is_main, f is not top_main, -f.score, f.rule_id, f.reason),
+        key=lambda f: (f is not top_main, not f.is_main, -f.score, f.rule_id, f.reason),
     )
     main_rule = top_main.rule_name if top_main else ""
 
@@ -83,11 +99,25 @@ def _score_transaction_findings(
     return score, level, main_rule, main_score, helper_score, triggered_rules, reasons
 
 
+def _explain_signals(score: int, signal: Signals, labels: list[str], reasons: list[str]) -> None:
+    if score < DEFAULT_CONFIG.medium_risk_threshold or (labels and reasons):
+        return
+    parts = sorted(signal.contributions(score).items(), key=lambda item: -item[1])[:3]
+    text = "Повышенные сигналы без правила: " + ", ".join(
+        f"{name} +{points:.1f}" for name, points in parts
+    )
+    if not labels:
+        labels.append(text)
+    if not reasons:
+        reasons.append(text)
+
+
 def _build_account_scores(
     scored_tx: pd.DataFrame,
     findings_by_tx: dict[str, list[RuleFinding]],
+    signals: dict[str, Signals],
     config: RulesConfig,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, dict[str, list[int]]]:
     tx_count: dict[str, int] = defaultdict(int)
     in_count: dict[str, int] = defaultdict(int)
     out_count: dict[str, int] = defaultdict(int)
@@ -95,7 +125,7 @@ def _build_account_scores(
     total_out: dict[str, float] = defaultdict(float)
     max_score: dict[str, int] = defaultdict(int)
     best_breakdown: dict[str, tuple[str, str, int, int]] = {}
-    flagged_tx_count: dict[str, int] = defaultdict(int)
+    participant_scores: dict[str, list[int]] = defaultdict(list)
     acc_findings: dict[str, list[RuleFinding]] = defaultdict(list)
     acc_finding_keys: dict[str, set[tuple[str, tuple[str, ...]]]] = defaultdict(set)
 
@@ -122,7 +152,7 @@ def _build_account_scores(
             if acc == sender:
                 applicable = [
                     f for f in tx_findings
-                    if f.rule_id != RULE_COLLECT_WITHDRAW or acc in f.primary_accounts
+                    if f.rule_id not in {RULE_COLLECT_WITHDRAW, NEAR_COLLECT} or acc in f.primary_accounts
                 ]
                 if len(applicable) != len(tx_findings):
                     result = _score_transaction_findings(applicable, config, row.signal_z)
@@ -133,8 +163,7 @@ def _build_account_scores(
             if acc not in best_breakdown or account_score > max_score[acc]:
                 best_breakdown[acc] = (tx_id, *breakdown)
                 max_score[acc] = account_score
-            if account_score >= config.high_risk_threshold:
-                flagged_tx_count[acc] += 1
+            participant_scores[acc].append(account_score)
             seen_keys = acc_finding_keys[acc]
             for f in applicable:
                 if f.rule_id == RULE_AMOUNT_ANOMALY and breakdown[0] in amount_based_names:
@@ -154,6 +183,7 @@ def _build_account_scores(
         ordered = sorted(
             findings_list,
             key=lambda f: (
+                f.rule_name != best_rule,
                 not f.is_main,
                 acc not in f.primary_accounts,
                 -f.score,
@@ -168,6 +198,7 @@ def _build_account_scores(
         )
         triggered_rules = list(dict.fromkeys(f.rule_name for f in ordered))
         reasons = _pick_reasons(ordered, config.max_reasons)
+        _explain_signals(score, signals[best_tx], triggered_rules, reasons)
 
         rows.append(
             {
@@ -183,7 +214,7 @@ def _build_account_scores(
                 "out_count": out_count[acc],
                 "total_in": round(total_in[acc], 2),
                 "total_out": round(total_out[acc], 2),
-                "flagged_tx_count": flagged_tx_count[acc],
+                "flagged_tx_count": sum(v >= config.high_risk_threshold for v in participant_scores[acc]),
                 "primary_main_hits": primary_main_hits,
                 "main_rule": main_rule,
                 "triggered_rules": triggered_rules,
@@ -205,7 +236,7 @@ def _build_account_scores(
             ascending=[False, False, False, False, True],
             kind="mergesort",
         ).reset_index(drop=True)
-    return accounts_df
+    return accounts_df, dict(participant_scores)
 
 
 def score_transactions(
@@ -280,6 +311,7 @@ def score_transactions(
             triggered_rules,
             reasons,
         ) = _score_transaction_findings(findings_by_tx.get(tx_id, []), config, signals[tx_id].z)
+        _explain_signals(score, signals[tx_id], triggered_rules, reasons)
         scores.append(score)
         levels.append(level)
         main_rules.append(main_rule)
@@ -309,10 +341,10 @@ def score_transactions(
         kind="mergesort",
     ).reset_index(drop=True)
 
-    accounts_df = _build_account_scores(scored_tx, findings_by_tx, config)
+    accounts_df, participant_scores = _build_account_scores(scored_tx, findings_by_tx, signals, config)
     return AnalysisResult(
         transactions=scored_tx,
-        accounts=accounts_df,
+        accounts=accounts_df, participant_scores=participant_scores,
         findings=list(findings), flows=flows, signals=signals,
     )
 

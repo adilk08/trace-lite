@@ -53,7 +53,15 @@ RULE_YOUNG_ACCOUNT = "young_account"
 RULE_NIGHT_TIME = "night_time"
 RULE_AMOUNT_ANOMALY = "amount_anomaly"
 
+NEAR_TRANSIT = "near_transit"
+NEAR_COLLECT = "near_collect_withdraw"
+NEAR_SPLIT = "near_split_transit"
+NEAR_RULES = frozenset({NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT})
+
 RULE_LABELS: dict[str, str] = {
+    NEAR_TRANSIT: "Почти транзит",
+    NEAR_COLLECT: "Почти сбор и вывод",
+    NEAR_SPLIT: "Почти транзит с дроблением",
     RULE_IMPOSSIBLE_TRAVEL: "Невозможное перемещение",
     RULE_AMOUNT_SPIKE: "Резкий выброс суммы",
     RULE_STRUCTURING: "Ниже порога",
@@ -69,19 +77,22 @@ RULE_LABELS: dict[str, str] = {
     RULE_AMOUNT_ANOMALY: "Необычно крупная сумма для счёта",
 }
 
-MAIN_RULES: frozenset[str] = frozenset(
+ALERT_RULES: frozenset[str] = frozenset(
     {
         *AMOUNT_BASED_RULES,
         RULE_STRUCTURING,
         RULE_NIGHT_BURST,
         RULE_SPLIT_TRANSIT,
-        RULE_NEW_ACCOUNT_VELOCITY,
         RULE_TRANSIT,
         RULE_CYCLE,
         RULE_SPLIT_COLLECT,
         RULE_COLLECT_WITHDRAW,
     }
 )
+
+
+# Для совместимости со списками поведенческих правил. Базу 70 даёт только ALERT_RULES.
+MAIN_RULES = ALERT_RULES | {RULE_NEW_ACCOUNT_VELOCITY}
 
 
 @dataclass(frozen=True)
@@ -133,7 +144,7 @@ class RulesConfig:
     structuring_window_hours: float = 24.0
     structuring_score: int = 70
 
-    # Дополнительно действует night_time (+10).
+    # Ночная серия сама даёт базу 70, ночное время входит в контекст.
     night_burst_min_tx: int = 4
     night_burst_window_minutes: int = 30
     night_burst_min_total: float = 100_000.
@@ -207,6 +218,11 @@ class RulesConfig:
         ("Контекст", 0.08),
     )
     alert_base: int = 70
+    near_base: int = 45
+    near_transit_min_minutes: int = 61
+    near_transit_max_minutes: int = 75
+    near_collect_min_senders: int = 6
+    near_split_counts: tuple[int, ...] = (7, 8)
 
     # --- Скоринг ---
     score_min: int = 0

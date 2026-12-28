@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import asin, cos, radians, sin, sqrt
 from typing import Any
 
 import pandas as pd
 
 from core.config import (
+    ALERT_RULES, NEAR_RULES, NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT,
     CITY_COORDS,
     DEFAULT_CONFIG,
     RULE_IMPOSSIBLE_TRAVEL,
@@ -68,6 +69,10 @@ class RuleFinding:
     involved_accounts: tuple[str, ...]
     reason: str
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_near(self) -> bool:
+        return self.rule_id in NEAR_RULES
 
 
 def format_amount(value: float) -> str:
@@ -597,7 +602,7 @@ def detect_collect_withdraw(
     records: list[TxRecord],
     config: RulesConfig = DEFAULT_CONFIG,
 ) -> list[RuleFinding]:
-    """Сбор и вывод: минимум 8 разных отправителей за 48 часов,
+    """Сбор и вывод: минимум 8 разных отправителей (6–7 для почти схемы) за 48 часов,
     затем за 24 часа уходит от 80% полученного.
 
     Магазины с большим числом входящих переводов без массового вывода >= 80%
@@ -615,7 +620,7 @@ def detect_collect_withdraw(
         out_txs = outgoing.get(account)
         if not out_txs:
             continue
-        if len({tx.sender for tx in in_txs}) < config.collect_withdraw_min_senders:
+        if len({tx.sender for tx in in_txs}) < min(config.near_collect_min_senders, config.collect_withdraw_min_senders):
             continue
 
         in_times = incoming_ts[account]
@@ -628,10 +633,11 @@ def detect_collect_withdraw(
             in_left = bisect_left(in_times, end_tx.ts_ns - in_window_ns)
             in_slice = in_txs[in_left : end_idx + 1]
             distinct_senders = {tx.sender for tx in in_slice}
-            if len(distinct_senders) < config.collect_withdraw_min_senders:
+            near = len(distinct_senders) < config.collect_withdraw_min_senders
+            if near and len(distinct_senders) < config.near_collect_min_senders:
                 continue
 
-            out_left = bisect_left(out_times, end_tx.ts_ns)
+            out_left = (bisect_right if near else bisect_left)(out_times, end_tx.ts_ns)
             out_right = bisect_right(out_times, end_tx.ts_ns + out_window_ns)
             if out_left >= out_right:
                 continue
@@ -639,6 +645,9 @@ def detect_collect_withdraw(
             total_in = sum(tx.amount for tx in in_slice)
             total_out = sum(tx.amount for tx in out_slice)
             ratio = total_out / total_in if total_in > 0 else 0.0
+            # Не выдавать частичный префикс сбора за отдельную почти-схему.
+            if near and end_idx + 1 < len(in_txs) and in_times[end_idx + 1] <= out_slice[0].ts_ns:
+                continue
             if ratio + eps >= config.collect_withdraw_min_out_ratio:
                 candidates.append(
                     (len(distinct_senders), total_in, ratio, -end_idx, in_slice, out_slice)
@@ -670,12 +679,18 @@ def detect_collect_withdraw(
                 f"{format_duration_minutes(out_dur_min)} выведено "
                 f"{format_amount(total_out)} ({ratio_pct:.1f}%)."
             )
+            near = sender_count < config.collect_withdraw_min_senders
+            rule = NEAR_COLLECT if near else RULE_COLLECT_WITHDRAW
+            if near:
+                reason = (f"{RULE_LABELS[rule]}: {sender_count} отправителей "
+                          f"(порог {config.collect_withdraw_min_senders}), выведено {ratio_pct:.1f}% "
+                          f"из {format_amount(total_in)} ₸ на счёте {account}.")
             findings.append(
                 RuleFinding(
-                    rule_id=RULE_COLLECT_WITHDRAW,
-                    rule_name=RULE_LABELS[RULE_COLLECT_WITHDRAW],
-                    score=config.collect_withdraw_score,
-                    is_main=True,
+                    rule_id=rule,
+                    rule_name=RULE_LABELS[rule],
+                    score=config.near_base if near else config.collect_withdraw_score,
+                    is_main=not near,
                     transaction_ids=tuple(dict.fromkeys(in_ids + out_ids)),
                     primary_accounts=(account,),
                     involved_accounts=_dedupe_accounts(
@@ -844,7 +859,7 @@ def _group(rule, score, rows, account, detail):
     involved = _dedupe_accounts([a for tx in rows for a in (tx.sender, tx.receiver)])
     interval = f"{format_dt(rows[0].ts)} — {format_dt(rows[-1].ts)}"
     return RuleFinding(
-        rule, RULE_LABELS[rule], score, True, tuple(t.tx_id for t in rows),
+        rule, RULE_LABELS[rule], score, rule in ALERT_RULES, tuple(t.tx_id for t in rows),
         (account,), involved, f"{RULE_LABELS[rule]} · {account} · {interval}. {detail}",
     )
 
@@ -889,24 +904,46 @@ def detect_series(records: list[TxRecord], config: RulesConfig = DEFAULT_CONFIG)
 def detect_turnover(records: list[TxRecord], config: RulesConfig, matched: set[str]):
     incoming, _, outgoing, times = _index_by_account(records)
     eps = config.transit_ratio_epsilon
+    used_near = set()
     for account, arrivals in incoming.items():
         if account not in times:
             continue
         stamps, rows = times[account], outgoing[account]
         for tx in arrivals:
             start = bisect_right(stamps, tx.ts_ns)
+            if tx.tx_id not in matched and tx.amount >= config.transit_min_incoming_amount:
+                left = bisect_left(stamps, tx.ts_ns + config.near_transit_min_minutes * MINUTE_NS)
+                right = bisect_right(stamps, tx.ts_ns + config.near_transit_max_minutes * MINUTE_NS)
+                for out in rows[left:right]:
+                    if out.receiver == tx.sender or out.tx_id in used_near:
+                        continue
+                    ratio = out.amount / tx.amount
+                    if config.transit_min_ratio - eps <= ratio <= config.transit_max_ratio + eps:
+                        pause = (out.ts_ns - tx.ts_ns) / MINUTE_NS
+                        yield _group(NEAR_TRANSIT, config.near_base, [tx, out], account,
+                                     f"пауза {pause:g} мин (порог {config.transit_window_minutes} мин), "
+                                     f"отправлено {ratio:.1%} из {format_amount(tx.amount)} ₸.")
+                        used_near.add(out.tx_id)
+                        break
             if tx.tx_id not in matched and tx.amount >= config.split_transit_min_incoming_amount:
                 end = bisect_right(stamps, tx.ts_ns + config.split_transit_window_minutes * MINUTE_NS)
                 forwards = [r for r in rows[start:end] if r.receiver != tx.sender]
-                if config.split_transit_min_out_count <= len(forwards) <= config.split_transit_max_out_count:
+                count = len(forwards)
+                ordinary = config.split_transit_min_out_count <= count <= config.split_transit_max_out_count
+                if ordinary or count in config.near_split_counts:
                     total = sum(r.amount for r in forwards)
                     ratio = total / tx.amount
                     if config.split_transit_min_ratio - eps <= ratio <= config.split_transit_max_ratio + eps:
-                        yield _group(RULE_SPLIT_TRANSIT, config.split_transit_score,
-                                     [tx, *forwards], account,
-                                     f"От {tx.sender} получено {format_amount(tx.amount)} ₸, "
-                                     f"далее {len(forwards)} переводами отправлено "
-                                     f"{format_amount(total)} ₸ ({ratio:.1%}).")
+                        if not ordinary:
+                            yield _group(NEAR_SPLIT, config.near_base, [tx, *forwards], account,
+                                         f"{count} частей (лимит {config.split_transit_max_out_count}), "
+                                         f"отправлено {ratio:.1%} из {format_amount(tx.amount)} ₸.")
+                        else:
+                            yield _group(RULE_SPLIT_TRANSIT, config.split_transit_score,
+                                         [tx, *forwards], account,
+                                         f"От {tx.sender} получено {format_amount(tx.amount)} ₸, "
+                                         f"далее {len(forwards)} переводами отправлено "
+                                         f"{format_amount(total)} ₸ ({ratio:.1%}).")
             if tx.amount < config.new_account_min_in_amount:
                 continue
             end = bisect_right(stamps, tx.ts_ns + config.new_account_window_hours * HOUR_NS)
@@ -940,4 +977,13 @@ def run_all_rules(
     findings.extend(detect_young_accounts(records, config))
     findings.extend(detect_night_transactions(records, config))
     findings.extend(_amount_findings(records, config))
-    return findings
+    alerts = {tid for f in findings if f.rule_id in ALERT_RULES for tid in f.transaction_ids}
+    result = []
+    for finding in findings:
+        if finding.is_near:
+            remaining = tuple(t for t in finding.transaction_ids if t not in alerts)
+            if not remaining:
+                continue
+            finding = replace(finding, transaction_ids=remaining)
+        result.append(finding)
+    return result

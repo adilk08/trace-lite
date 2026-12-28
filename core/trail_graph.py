@@ -71,9 +71,10 @@ def _svg(rows: Sequence[TrailRow], count: int, vertical: bool, ids: dict[str, in
         'role="group" aria-label="Переводы по времени и сумме">',
     ]
     for color in RISK_COLORS:
-        svg.append(f'<defs><marker id="arrow-{orientation}-{color[1:]}" markerWidth="8" markerHeight="8" '
+        outline = ' stroke="#FFFCF6" stroke-width="1.5" stroke-linejoin="round"' if color == RISK_COLORS[3] else ""
+        svg.append(f'<defs><marker id="arrow-{orientation}-{color[1:]}" overflow="visible" markerWidth="8" markerHeight="8" '
                    'refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">'
-                   f'<path fill="{color}" d="M0,0 L8,4 L0,8 Z"/></marker></defs>')
+                   f'<path fill="{color}"{outline} d="M0,0 L8,4 L0,8 Z"/></marker></defs>')
     nodes = {(level, account): position(level, i, len(group))
              for level, group in accounts.items() for i, account in enumerate(group)}
     shown = {}
@@ -106,10 +107,11 @@ def _svg(rows: Sequence[TrailRow], count: int, vertical: bool, ids: dict[str, in
             active = " current" if i == count - 1 else ""
             fit = ' textLength="80" lengthAdjust="spacingAndGlyphs"' if len(amount) > 11 else ""
             color = risk_color(row.risk_score)
+            outline = f'<path class="outline" d="{path}"/>' if color == RISK_COLORS[3] else ""
             svg.append(
                 f'<g class="{kind}{active}" tabindex="0" aria-label="{detail}" '
                 f'data-source="{ids[row.sender]}" data-target="{ids[row.receiver]}">'
-                f'<title>{detail}</title>'
+                f'<title>{detail}</title>{outline}'
                 f'<path class="line" d="{path}" stroke="{color}" '
                 f'marker-end="url(#arrow-{orientation}-{color[1:]})"/>'
                 f'<g transform="translate({x} {y})">'
@@ -124,11 +126,11 @@ def _svg(rows: Sequence[TrailRow], count: int, vertical: bool, ids: dict[str, in
         label = account if len(account) <= 8 else account[:4] + "…" + account[-3:]
         score = account_scores.get(account, 0)
         color = risk_color(score)
-        ink = "#ffffff" if color in (RISK_COLORS[0], RISK_COLORS[3]) else "#142e48"
+        ink = "#FFFCF6" if color in (RISK_COLORS[0], RISK_COLORS[3]) else "#14120e"
         active = "true" if selected == account else "false"
         tooltip = escape(f"Счёт {account} · скор {score}")
         svg.append(
-            f'<g class="account" data-account="{ids[account]}" role="button" tabindex="0" '
+            f'<g class="account" data-account="{ids[account]}" data-band="{RISK_COLORS.index(color)}" role="button" tabindex="0" '
             f'aria-pressed="{active}" aria-label="{tooltip}" transform="translate({x} {y})">'
             f'<title>{tooltip}</title>'
             f'<rect x="-42" y="-15" width="84" height="30" rx="15" style="fill:{color}"/>'
@@ -171,29 +173,30 @@ def render_trail_graph(rows: Sequence[TrailRow], visible_count: int, theme: str 
 
 _STYLE = """
 <style>
-:root {--bg:#f6f9fc;--ink:#142e48;--muted:#405e76;--card:white;
-  --border:#c7d9e3;--accent:#087873;--pulse:#bc442b;--arrow:#539893}
-.dark {color-scheme:dark;--bg:#101d2a;--ink:#edf6ff;--muted:#b9cfdf;--card:#1c3144;
-  --border:#415d74;--accent:#70ded0;--pulse:#ff997f;--arrow:#61bab4}
+:root {color-scheme:dark;--bg:#030305;--ink:#FFFCF6;--muted:#B8B3AA;--card:#1E2024;
+  --border:#32353D;--accent:#FFFCF6;--pulse:#FFFCF6}
 body {margin:0;display:flex;flex-direction:column;height:100vh;background:var(--bg);
-  color:var(--ink);font:12px/1.4 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+  color:var(--ink);font:12px/1.4 "Noto Sans","Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
 main {flex:1;min-height:0;display:flex;overflow:auto}
-svg {flex:none;display:block;margin:auto;width:100%;height:auto;text-anchor:middle}
+svg {font-family:ui-monospace,"Noto Sans Mono",monospace;flex:none;display:block;margin:auto;width:100%;height:auto;text-anchor:middle}
 .mobile {display:none}
 @media (max-width:650px) {.desktop {display:none}.mobile {display:block}}
 .line {fill:none;stroke-width:2.3}
+.outline {stroke:#FFFCF6;fill:none;stroke-width:5.3}
+.linked .outline {stroke-width:7}
 .muted {opacity:.3}
 .linked .line {stroke-width:4}
-rect {fill:var(--card);stroke:var(--border);stroke-width:1.2}
+rect {fill:var(--bg);stroke:var(--border);stroke-width:1.2}
 text {fill:var(--muted)}
 .amount {font-size:13px;font-weight:700;fill:var(--ink)}
 .pause {fill:var(--accent);font-weight:600}
-.start rect {fill:#087873;stroke:#087873}
-.start text {fill:white}
+.start rect {stroke:#FFFCF6}
+.start text {fill:#FFFCF6}
 .start .pause {letter-spacing:1px;font-size:11px}
 .account rect {stroke:none}
+.account[data-band="2"] rect,.account[data-band="3"] rect {stroke:#FFFCF6;stroke-width:1.7}
 .account text {font-weight:600}
-.account[aria-pressed=true] rect {stroke:var(--ink);stroke-width:3}
+.account[aria-pressed=true] rect {stroke:var(--ink);stroke-width:4}
 g[tabindex] {cursor:pointer;outline:none}
 .transfer.current rect,g[data-source]:focus rect,g[data-source]:hover rect {stroke:var(--pulse);stroke-width:2}
 @media (prefers-reduced-motion:no-preference) {

@@ -86,3 +86,15 @@ def test_score_boundaries_and_chain_histories() -> None:
     assert [e["color"]["color"] for e in edges] == [RISK_COLORS[3], RISK_COLORS[0]]
     assert "network.selectNodes([nodes[0]], true)" in script
     assert "showHistory(nodes[0])" in script and "line.textContent = text" in script
+
+
+def test_dark_graph_has_contrasting_critical_nodes_and_arrows():
+    frame = make_df([make_tx("x", "2026-01-01 12:00", "a", "b", 200000)])
+    frame["risk_score"] = 85
+    html = render_graph(frame, "b", theme="dark")
+    script = html.rsplit("<script>", 1)[1]
+    nodes, _ = json.JSONDecoder().raw_decode(script.split("nodes: ", 1)[1])
+    assert all(n["color"]["background"] == "#4D0909" and n["color"]["border"] == "#FFFCF6"
+               and n["borderWidthSelected"] == 4 for n in nodes)
+    assert 'background:"#030305"' in script and 'outline(ctx.lineWidth + 3)' in script
+    assert "<script src=" not in html

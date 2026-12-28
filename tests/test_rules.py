@@ -286,7 +286,9 @@ def test_collect_withdraw_negative_cases() -> None:
     )
 
     df = make_df(rows_7 + rows_low_out + rows_late)
-    assert detect_collect_withdraw(_build_records(df), DEFAULT_CONFIG) == []
+    (only,) = detect_collect_withdraw(_build_records(df), DEFAULT_CONFIG)
+    assert only.rule_id == "near_collect_withdraw" and only.is_near
+    assert set(only.transaction_ids) == {row["transaction_id"] for row in rows_7}
 
 
 # --- Вспомогательные правила ---
