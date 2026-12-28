@@ -56,9 +56,11 @@ RULE_AMOUNT_ANOMALY = "amount_anomaly"
 NEAR_TRANSIT = "near_transit"
 NEAR_COLLECT = "near_collect_withdraw"
 NEAR_SPLIT = "near_split_transit"
-NEAR_RULES = frozenset({NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT})
+NEAR_NEW_ACCOUNT = "near_new_account_velocity"
+NEAR_RULES = frozenset({NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT, NEAR_NEW_ACCOUNT})
 
 RULE_LABELS: dict[str, str] = {
+    NEAR_NEW_ACCOUNT: "Быстрый вывод с нового счёта",
     NEAR_TRANSIT: "Почти транзит",
     NEAR_COLLECT: "Почти сбор и вывод",
     NEAR_SPLIT: "Почти транзит с дроблением",

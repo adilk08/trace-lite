@@ -131,3 +131,53 @@ def test_near_miss_never_overrides_transit_on_shared_leg():
     assert scores.loc["mid"].main_rule_score == 70
     assert "Почти" not in scores.loc["mid"].reasons_text
     assert all("mid" not in f.transaction_ids for f in result.findings if f.is_near)
+
+
+def test_new_account_multi_recipient_is_medium_45_to_69():
+    result = analyze_transactions(make_df([
+        transfer("in", "source", "young", 150000),
+        transfer("first", "young", "x", 45000, 10, age_days=12),
+        transfer("last", "young", "y", 45000, 1440, age_days=12),
+    ]))
+    for row in result.transactions.itertuples():
+        assert row.risk_score == 45 + round(24 * row.signal_z)
+        assert "на 2 разных счёта" in row.reasons_text
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_new_account_to_cycle_or_turnover_is_medium_45_to_69(cycle):
+    rows = [transfer("in", "source", "young", 150000),
+            transfer("out", "young", "next", 90000, 12, age_days=12)]
+    if cycle:
+        rows += [transfer("a", "next", "other", 52000, 2000),
+                 transfer("b", "other", "next", 52000, 2010)]
+    else:
+        rows += [transfer("a", "next", "other", 54000, 1452)]
+    tx = analyze_transactions(make_df(rows)).transactions.set_index("transaction_id")
+    assert tx.loc[["in", "out"]].risk_score.between(45, 69).all()
+    assert ("участвующий" if cycle else "переславший") in tx.loc["out"].reasons_text
+    if cycle:
+        assert tx.loc[["a", "b"]].risk_score.ge(70).all()
+
+
+@pytest.mark.parametrize("extra", [[], [("next", 90000, 13)], [("x", 54000, 1453)],
+                                   [("young", 10000, 13), ("x", 45000, 14)], [("x", 54000, 12)]])
+def test_new_account_single_passive_recipient_uses_regular_formula(extra):
+    rows = [transfer("in", "source", "young", 150000),
+            transfer("out", "young", "next", 90000, 12, age_days=12)]
+    rows.extend(transfer(i, "next", dst, value, time) for i, (dst, value, time) in enumerate(extra))
+    tx = analyze_transactions(make_df(rows)).transactions.set_index("transaction_id")
+    for row in tx.loc[["in", "out"]].itertuples():
+        assert row.risk_score == round(69 * row.signal_z)
+
+
+def test_new_account_same_recipient_twice_and_stronger_split():
+    rows = [transfer("in", "a", "young", 150000),
+            transfer("out", "young", "other", 50000, 1, age_days=10)]
+    duplicate = analyze_transactions(make_df(rows + [
+        transfer("again", "young", "other", 45000, 2, age_days=10)]))
+    assert duplicate.transactions.main_rule_score.eq(0).all()
+    strong = analyze_transactions(make_df(rows + [
+        transfer("last", "young", "another", 90000, 2, age_days=10)]))
+    assert strong.transactions.main_rule_score.eq(70).all()
+    assert not any(f.is_near for f in strong.findings)

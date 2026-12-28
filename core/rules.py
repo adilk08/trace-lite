@@ -16,7 +16,7 @@ from typing import Any
 import pandas as pd
 
 from core.config import (
-    ALERT_RULES, NEAR_RULES, NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT,
+    ALERT_RULES, NEAR_RULES, NEAR_TRANSIT, NEAR_COLLECT, NEAR_SPLIT, NEAR_NEW_ACCOUNT,
     CITY_COORDS,
     DEFAULT_CONFIG,
     RULE_IMPOSSIBLE_TRAVEL,
@@ -957,6 +957,52 @@ def detect_turnover(records: list[TxRecord], config: RulesConfig, matched: set[s
                              f"({total / tx.amount:.1%}).")
 
 
+def _new_account_findings(records: list[TxRecord], findings: list[RuleFinding],
+                          config: RulesConfig, alerts: set[str]):
+    """Уточняем оборот только по уже найденным тревогам и фактическим переводам."""
+    active = {name for f in findings if f.rule_id in ALERT_RULES for name in f.involved_accounts}
+    by_id = {r.tx_id: r for r in records}
+    _, _, outgoing, times = _index_by_account(records)
+    window = int(config.new_account_window_hours * HOUR_NS)
+
+    def forwarded(payment: TxRecord) -> bool:
+        stamps = times.get(payment.receiver, ())
+        start = bisect_right(stamps, payment.ts_ns)
+        end = bisect_right(stamps, payment.ts_ns + window)
+        # Индекс уже исключает самопереводы. Возвраты отправителю не учитываем.
+        total = sum(r.amount for r in outgoing.get(payment.receiver, ())[start:end]
+                    if r.receiver != payment.sender)
+        return total >= config.new_account_min_out_ratio * payment.amount
+
+    for f in findings:
+        if f.rule_id != RULE_NEW_ACCOUNT_VELOCITY:
+            yield f
+            continue
+        incoming, *payments = (by_id[tid] for tid in f.transaction_ids)
+        recipients = {r.receiver for r in payments}
+        count = len(recipients)
+        if count >= 2:
+            noun = "счёта" if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14) else "счетов"
+            destination = f"на {count} разных {noun}"
+        elif recipients & active:
+            destination = "на счёт, участвующий в обороте по правилу высокого риска"
+        elif any(forwarded(r) for r in payments):
+            destination = (f"на счёт, переславший дальше не менее {config.new_account_min_out_ratio:.0%} "
+                           f"за {config.new_account_window_hours:g} ч")
+        else:
+            yield f
+            continue
+        total = sum(r.amount for r in payments)
+        reason = (f"Новый счёт {incoming.receiver} ({payments[0].age_days} дн.) быстро вывел "
+                  f"{format_amount(total)} ₸ ({total / incoming.amount:.0%}) {destination}.")
+        # Для уже отмеченных операций сохраняем прежнее пояснение без второй базы.
+        strong = tuple(tid for tid in f.transaction_ids if tid in alerts)
+        if strong:
+            yield replace(f, transaction_ids=strong)
+        yield replace(f, rule_id=NEAR_NEW_ACCOUNT, rule_name=RULE_LABELS[NEAR_NEW_ACCOUNT],
+                      score=config.near_base, reason=reason)
+
+
 def run_all_rules(
     df: pd.DataFrame,
     config: RulesConfig = DEFAULT_CONFIG,
@@ -979,7 +1025,7 @@ def run_all_rules(
     findings.extend(_amount_findings(records, config))
     alerts = {tid for f in findings if f.rule_id in ALERT_RULES for tid in f.transaction_ids}
     result = []
-    for finding in findings:
+    for finding in _new_account_findings(records, findings, config, alerts):
         if finding.is_near:
             remaining = tuple(t for t in finding.transaction_ids if t not in alerts)
             if not remaining:

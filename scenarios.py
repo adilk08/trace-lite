@@ -1,4 +1,4 @@
-"""Независимые вымышленные переводы и проверка стандартных настроек TRACE Lite."""
+"""Независимые вымышленные переводы и проверка стандартных настроек PRISM (Призма)."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def build_report(csv_dir: Path | None = None) -> str:
         groups.setdefault(case.key, []).append((case, scores))
 
     lines = [
-        "# TRACE Lite 2 — проверка на вымышленных переводах",
+        "# PRISM (Призма) — проверка на вымышленных переводах",
         "",
         "Запустите `python scenarios.py` из корня проекта. Команда `python scenarios.py --csv examples` "
         "также запишет примеры для загрузки по одному в браузер. "

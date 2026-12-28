@@ -1,4 +1,4 @@
-"""TRACE Lite — локальный интерфейс анализа переводов."""
+"""PRISM (Призма) — интерфейс анализа переводов."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 from streamlit.components.v1 import html
 
-from core.config import DEFAULT_CONFIG, NEAR_COLLECT, REQUIRED_COLUMNS, RULE_COLLECT_WITHDRAW
+from core.config import ALERT_RULES, DEFAULT_CONFIG, NEAR_COLLECT, REQUIRED_COLUMNS, RULE_COLLECT_WITHDRAW
 from core.flow import connected_ids
 from core.graph import RISK_COLORS, account_histories, detect_communities, render_graph
 from core.load import DataValidationError, DatasetSummary, load_transactions
@@ -32,8 +32,8 @@ def header() -> tuple[str, DatasetSummary, AnalysisResult]:
     with st.container(horizontal=True, vertical_alignment="center", key="masthead"):
         st.html("""
           <div class="brand">
-            <strong>TRACE <span>Lite 2</span></strong>
-            <span class="subtitle">Анализ переводов</span>
+            <strong>PRISM</strong>
+            <span class="subtitle">Призма · Анализ переводов</span>
           </div>""")
         st.button("Демо-данные", on_click=reset_demo, icon=":material/dataset:")
         with st.popover("Загрузить CSV", type="primary", icon=":material/upload_file:"):
@@ -48,7 +48,7 @@ def header() -> tuple[str, DatasetSummary, AnalysisResult]:
             st.code(", ".join(REQUIRED_COLUMNS), language=None, wrap_lines=True)
             st.download_button("Скачать пример CSV", demo,
                                "transactions.csv", "text/csv", on_click="ignore")
-    st.html('<div class="notice">Скор — подсказка, а не обвинение. Он не показывает вероятность нарушения.</div>')
+    st.html('<div class="notice">Инструмент для ручной проверки. Решение всегда за аналитиком.</div>')
     try:
         name, data = "Демо-данные", demo
         if upload is not None:
@@ -62,7 +62,7 @@ def header() -> tuple[str, DatasetSummary, AnalysisResult]:
             st.text(str(exc))
         raise
     if upload is not None:
-        feedback.success(f"Загружено операций — {summary.transaction_count}. Можно закрыть это окно.")
+        feedback.success(f"Загружено операций: {summary.transaction_count}. Окно можно закрыть.")
     return name, summary, analysis
 
 
@@ -109,11 +109,89 @@ def table_style(frame: pd.DataFrame):
     })
 
 
+def goto_page(key: str, page: int):
+    st.session_state[key] = page
+
+
+def page_size(section: str) -> int:
+    return st.selectbox("Строк на странице", (15, 25, 50), format_func=lambda n: f"{n} строк",
+                        label_visibility="collapsed", width=135, key=f"{section}_size")
+
+
+def page_slice(frame: pd.DataFrame, section: str, size: int, filters: tuple):
+    state = st.session_state
+    page_key = f"{section}_page"
+    scope = f"{section}_filters_used"
+    signature = (state.revision, size, *filters)
+    pages = max(1, (len(frame) + size - 1) // size)
+    if state.get(scope) != signature or state.get(page_key, 1) > pages:
+        state[page_key] = 1
+        state[scope] = signature
+    page = state[page_key]
+    if not frame.empty:
+        with st.container(horizontal=True, vertical_alignment="center", key=f"pager_{section}"):
+            st.button("‹ Назад", key=f"{section}_prev", disabled=page == 1,
+                      on_click=goto_page, args=(page_key, page - 1))
+            st.caption(f"Стр. {page} из {pages} (всего {len(frame)})")
+            st.button("Вперёд ›", key=f"{section}_next", disabled=page == pages,
+                      on_click=goto_page, args=(page_key, page + 1))
+    start = (page - 1) * size
+    return frame.iloc[start:start + size]
+
+
+def review_targets(analysis: AnalysisResult, rows: pd.DataFrame, role: str) -> set[str]:
+    if "account_id" in rows:
+        return set(rows.account_id)
+    if role == "Оба":
+        return set(rows.sender_account) | set(rows.receiver_account)
+    if role == "Отправитель":
+        return set(rows.sender_account)
+    if role == "Получатель":
+        return set(rows.receiver_account)
+
+    # Для сбора выбираем только сборщика, даже если операция попала в другую цепочку.
+    selected = set(rows.transaction_id)
+    primary = {}
+    collectors = {}
+    for finding in analysis.findings:
+        if finding.rule_id not in ALERT_RULES and not finding.is_near:
+            continue
+        target = collectors if finding.rule_id in {RULE_COLLECT_WITHDRAW, NEAR_COLLECT} else primary
+        for tid in selected.intersection(finding.transaction_ids):
+            target.setdefault(tid, set()).update(finding.primary_accounts)
+    result = set()
+    for row in rows.itertuples():
+        tid = row.transaction_id
+        result.update(collectors.get(tid) or primary.get(tid) or {row.sender_account})
+    return result
+
+
+def change_marks(accounts: set[str], add: bool):
+    marked = st.session_state.marked
+    if add:
+        marked.update(accounts)
+    else:
+        marked.difference_update(accounts)
+
+
+def batch_actions(analysis: AnalysisResult, rows: pd.DataFrame, mode: str):
+    role = "Ключевой счёт"
+    if mode == "Операции":
+        role = st.selectbox("Кого отмечать", [role, "Отправитель", "Получатель", "Оба"], key="batch_role")
+    accounts = review_targets(analysis, rows, role)
+    with st.container(horizontal=True, key="batch_actions"):
+        if mode != "На проверке":
+            st.button(f"Отметить выбранные ({len(accounts)})", type="primary", key="batch_add",
+                      on_click=change_marks, args=(accounts, True))
+        st.button(f"Снять отметку ({len(accounts)})", key="batch_remove",
+                  on_click=change_marks, args=(accounts, False))
+
+
 def risk_list(analysis: AnalysisResult) -> tuple[pd.Series | None, bool]:
     rev = st.session_state.revision
     marked = st.session_state.marked
     st.subheader("По уровню риска", anchor=False)
-    st.caption(f"Счетов на проверке · {len(marked)}")
+    st.caption(f"Счетов на проверке: {len(marked)}")
     mode = st.radio(
         "Список", ["Операции", "Счета", "На проверке"],
         horizontal=True, label_visibility="collapsed", key=f"mode_{rev}",
@@ -135,13 +213,23 @@ def risk_list(analysis: AnalysisResult) -> tuple[pd.Series | None, bool]:
         "Поиск", placeholder="ID операции или счёт" if by_tx else "Номер счёта",
         icon=":material/search:", label_visibility="collapsed", key=f"search_{rev}_{mode}",
     ).strip()
+    high = st.session_state.high_limit
+    levels = {"Все": None, f"Высокий {high}+": "высокий",
+              f"Средний 40–{high - 1}": "средний", "Низкий < 40": "низкий"}
+    with st.container(horizontal=True, key="risk_filters"):
+        level = st.selectbox("Уровень риска списка", levels.keys(), key=f"risk_level_{rev}",
+                             label_visibility="collapsed")
+        size = page_size("risk")
+    if levels[level]:
+        frame = frame[frame.risk_level == levels[level]]
     if query:
         columns = [field, "sender_account", "receiver_account"] if by_tx else [field]
         frame = frame.loc[pd.concat([
             frame[c].str.contains(query, case=False, regex=False) for c in columns
         ], axis=1).any(axis=1)]
+    frame = page_slice(frame, "risk", size, (mode, query, level, high))
     if frame.empty:
-        st.info("Совпадений нет. Измените запрос или очистите поиск.")
+        st.info("Совпадений нет. Измените запрос или уровень риска.")
         return None, by_tx
 
     table = frame[["risk_score", field]].copy()
@@ -156,20 +244,27 @@ def risk_list(analysis: AnalysisResult) -> tuple[pd.Series | None, bool]:
                                       frame.transaction_id if by_tx else frame.score_transaction_id,
                                       frame.risk_score)
     ]
-    st.caption(f"Строк — {len(table)}. Выберите строку для разбора.")
+    hint = st.empty()
+    actions = st.empty()
     event = st.dataframe(
-        table_style(table), hide_index=True, height=min(397, 39 + 44 * len(table)), row_height=44,
+        table_style(table), hide_index=True, height=42 + 44 * len(table), row_height=44,
         column_config={
-            "risk_score": st.column_config.NumberColumn("Скор", width=57),
-            field: st.column_config.TextColumn("Операция" if by_tx else "Счёт", width=101),
-            "review": st.column_config.TextColumn("✓", width=38, help="Счёт отмечен для проверки"),
-            "reason": st.column_config.TextColumn("Причина"),
+            "risk_score": st.column_config.NumberColumn("Скор", width=50),
+            field: st.column_config.TextColumn("ID" if by_tx else "Счёт", width=85),
+            "review": st.column_config.TextColumn("✓", width=34, help="Счёт отмечен для проверки"),
+            "reason": st.column_config.TextColumn("Причина", width=106),
         },
-        on_select="rerun", selection_mode="single-row",
-        key=f"risk_{rev}_{mode}_{query}_{len(table)}",
+        on_select="rerun", selection_mode="multi-row",
+        key=f"risk_{rev}_{mode}_{query}_{level}_{size}_{st.session_state.risk_page}",
     )
     rows = event.selection.rows
-    return frame.iloc[rows[0] if rows else 0], by_tx
+    if rows:
+        hint.caption(f"Выбрано строк: {len(rows)}. На кнопках указано число счетов.")
+        with actions.container():
+            batch_actions(analysis, frame.iloc[rows], mode)
+    else:
+        hint.caption(f"Строк: {len(table)}. Нажмите на строку для разбора.")
+    return frame.iloc[rows[-1] if rows else 0], by_tx
 
 
 def show_details(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
@@ -179,15 +274,15 @@ def show_details(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
                  f" · {format_amount(row.amount)} · {format_dt(row.timestamp)}")
     else:
         title = f"Счёт {escape(row.account_id)}"
-        extra = (f"Операций — {row.tx_count} · Получено {format_amount(row.total_in)}"
-                 f" · Отправлено {format_amount(row.total_out)}")
+        extra = (f"Операций: {row.tx_count} · Получено: {format_amount(row.total_in)}"
+                 f" · Отправлено: {format_amount(row.total_out)}")
     rule = (row.main_rule if by_tx else row.score_rule) or "Без основного правила"
     anchor = "" if by_tx else f"Максимум по операции {escape(row.score_transaction_id)} · "
     tid = row.transaction_id if by_tx else row.score_transaction_id
     signals = analysis.signals[tid]
     flow = signals.flow
     tx = row if by_tx else analysis.transactions.loc[analysis.transactions.transaction_id.eq(tid)].iloc[0]
-    typical = (f"Обычно переводит {format_amount(signals.typical)} ₸ (прошлых переводов — {signals.observations})"
+    typical = (f"Обычно переводит {format_amount(signals.typical)} ₸ (прошлых переводов: {signals.observations})"
                if signals.typical is not None else "Первый перевод отправителя в файле")
     if tx.sender_account == tx.receiver_account:
         typical = "Самоперевод исключён из истории"
@@ -197,7 +292,7 @@ def show_details(analysis: AnalysisResult, row: pd.Series, by_tx: bool) -> None:
     if flow.t_next is not None:
         pause += f" Дальше ушло {flow.forwarded:.1%} в среднем за {flow.t_next:.1f} мин."
     if flow.length > 1:
-        pause += f" Операций в горячем пути — {flow.length}, до конца дошло {flow.retained:.1%}."
+        pause += f" Операций в горячем пути: {flow.length}, до конца дошло {flow.retained:.1%}."
     parts = signals.contributions(row.helper_score)
     breakdown = " · ".join(
         f"{name} +{points:.1f}" for name, points in sorted(parts.items(), key=lambda p: -p[1])
@@ -246,7 +341,7 @@ def select_party(analysis: AnalysisResult, row: pd.Series, section: str) -> str:
     parties = {row.sender_account: "Отправитель", row.receiver_account: "Получатель"}
     if row.sender_account == row.receiver_account:
         parties = {row.sender_account: "Свой счёт"}
-    priorities = sorted((f for f in analysis.findings if f.is_main and row.transaction_id in f.transaction_ids),
+    priorities = sorted((f for f in analysis.findings if (f.is_main or f.is_near) and row.transaction_id in f.transaction_ids),
                         key=lambda f: (-f.score, f.rule_id))
     preferred = next((a for a in parties if priorities and a in priorities[0].primary_accounts),
                      row.sender_account)
@@ -345,9 +440,9 @@ def data_tab(summary: DatasetSummary, analysis: AnalysisResult, filename: str) -
     tx = analysis.transactions
     st.subheader("Загруженные операции", anchor=False)
     st.caption(
-        f"Отправителей — {format_amount(summary.sender_count)} · "
-        f"Получателей — {format_amount(summary.receiver_count)} · "
-        f"Уникальных счетов — {format_amount(summary.account_count)}"
+        f"Отправителей: {format_amount(summary.sender_count)} · "
+        f"Получателей: {format_amount(summary.receiver_count)} · "
+        f"Счетов: {format_amount(summary.account_count)}"
     )
     with st.container(horizontal=True, vertical_alignment="center", key="data_filters"):
         query = st.text_input(
@@ -363,6 +458,7 @@ def data_tab(summary: DatasetSummary, analysis: AnalysisResult, filename: str) -
             label_visibility="collapsed",
             key=f"data_level_{rev}",
         )
+        size = page_size("data")
     filtered = tx
     if level != "Все уровни":
         filtered = filtered[filtered["risk_level"] == level]
@@ -374,11 +470,13 @@ def data_tab(summary: DatasetSummary, analysis: AnalysisResult, filename: str) -
                 axis=1,
             ).any(axis=1)
         ]
-    st.caption(f"Показано операций: {len(filtered)} из {len(tx)}.")
+    if query or level != "Все уровни":
+        st.caption(f"Показано операций: {len(filtered)} из {len(tx)}.")
+    filtered = page_slice(filtered, "data", size, (query, level))
     if filtered.empty:
         st.info("По выбранным условиям операций нет. Измените поиск или фильтр уровня риска.")
     else:
-        transaction_table(filtered)
+        transaction_table(filtered, paginated=True)
     st.download_button(
         f"Скачать {filename}",
         results_csv(tx),
@@ -390,14 +488,15 @@ def data_tab(summary: DatasetSummary, analysis: AnalysisResult, filename: str) -
     )
 
 
-def transaction_table(tx: pd.DataFrame) -> None:
+def transaction_table(tx: pd.DataFrame, *, paginated: bool = False) -> None:
     labels = {
         "transaction_id": "Операция", "risk_score": "Скор", "sender_account": "Откуда",
         "receiver_account": "Куда", "amount": "Сумма", "timestamp": "Дата и время",
         "channel": "Канал", "city": "Город", "sender_account_age_days": "Возраст счёта, дней",
         "reasons_text": "Причины",
     }
-    st.dataframe(table_style(tx[list(labels)]), column_config=labels, hide_index=True, width="stretch")
+    layout = {"row_height": 44, "height": 42 + 44 * len(tx)} if paginated else {}
+    st.dataframe(table_style(tx[list(labels)]), column_config=labels, hide_index=True, width="stretch", **layout)
 
 
 def explain_routine(tx: pd.DataFrame) -> None:
@@ -428,7 +527,7 @@ def explain_routine(tx: pd.DataFrame) -> None:
             account = typical.people.idxmax()
             st.text(f"Пример · {account} · плательщиков {typical.at[account, 'people']} · "
                     f"максимальный скор поступлений {typical.at[account, 'peak']}.")
-        st.caption("Примеры иллюстрируют поведение. Назначение платежей в файле не указано.")
+        st.caption("В файле нет назначения платежей, поэтому это ориентиры.")
 
 
 def show_metrics(tx: pd.DataFrame, account: str) -> None:
@@ -440,7 +539,7 @@ def show_metrics(tx: pd.DataFrame, account: str) -> None:
         m = cache[account]
         delay = "мало данных" if m.pause_minutes is None else f"{m.pause_minutes:.2f} мин"
         cv = "мало данных" if m.pause_cv is None else f"{m.pause_cv:.3f}"
-        st.caption("Эти показатели не влияют на скор и не выражают вероятность нарушения.")
+        st.caption("Справочные метрики (на балл не влияют).")
         st.markdown(f"**PTR · {m.ptr:.1%}** — доля быстрых исходящих за первый час "
                     "относительно всех поступлений, максимум 100%.")
         st.markdown(f"**Пауза Δt · {delay}** — типичное время от последнего прихода "
@@ -487,16 +586,16 @@ def show_trail(tx: pd.DataFrame, account: str, transaction_id: str | None, conte
         delay = format_duration_minutes(elapsed) if elapsed >= 1 else f"{elapsed * 60:.1f} с"
         st.write(f"Из {format_amount(start.amount)} ₸ за {delay} отправлено "
                  f"{format_amount(trail.forwarded)} ₸ ({trail.forwarded / start.amount:.1%}). "
-                 f"Счетов на первом шаге — {len({r.receiver for r in first})}.")
+                 f"Счетов на первом шаге: {len({r.receiver for r in first})}.")
     elif direction != BACKWARD:
-        st.write(f"Стартовая сумма — {format_amount(start.amount)} ₸. Продолжения в этом окне нет.")
+        st.write(f"Старт: {format_amount(start.amount)} ₸. Дальше в этом окне переводов нет.")
     if any(r.step < 0 for r in rows):
         st.caption("При поиске назад поступления показаны целиком. Они могут превышать стартовую сумму.")
     elif direction == BACKWARD:
         st.info("Предшествующих поступлений в выбранном окне нет.")
     st.caption("Здесь поиск по времени и сумме от 5% каждого шага. В итогах только входы и концы ветвей. "
                "Для связей по очереди поступлений откройте «Схема» → «Вся цепочка». "
-               "Совпадение не доказывает, что это те же деньги.")
+               "Маршрут собран по времени и суммам — это одна из версий.")
     count = len(rows)
     if count > 1:
         count = st.slider("Проиграть след", 1, count, count,
@@ -585,7 +684,7 @@ def communities(analysis):
 
 
 def main() -> None:
-    st.set_page_config(page_title="TRACE Lite 2 · Анализ переводов", layout="wide")
+    st.set_page_config(page_title="PRISM (Призма) · Анализ переводов", layout="wide")
     st.html(PROJECT_DIR / "style.css")
     try:
         name, summary, analysis = header()
@@ -600,7 +699,7 @@ def main() -> None:
         with summary_slot:
             overview(name, summary, analysis.transactions)
             if filename != "results.csv":
-                st.warning("Пороги изменены для всех вкладок этой сессии. Выгрузка — results_what_if.csv.")
+                st.warning("Пороги изменены для всех вкладок этой сессии. Файл выгрузки: results_what_if.csv.")
         left, right = st.columns([1, 1.35], gap="medium")
         with left:
             with st.container(border=True, key="ranking"):
@@ -629,8 +728,8 @@ def main() -> None:
                     "Вид графа", ["Схема", "След денег"], horizontal=True,
                     label_visibility="collapsed", key="graph_mode",
                 )
-                st.caption("„Схема“ строит связи по очередям FIFO (один приход расходуется один раз, окно 24 ч). "
-                           "„След денег“ — ручной поиск маршрутов по времени и сумме с гибким окном.")
+                st.caption("«Схема» строит связи по очередям FIFO (один приход тратится один раз, окно 24 ч). "
+                           "«След денег» ищет маршруты по времени и сумме в выбранном окне.")
                 if mode != "След денег":
                     show_details(analysis, row, by_tx)
                 show_graph(analysis, row, by_tx, mode == "След денег")
